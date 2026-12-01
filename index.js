@@ -177,15 +177,22 @@ export function apply(ctx) {
 
           try {
             const upstream = await fetchUpstream(target, channel)
+            if (!upstream.ok) {
+              // 上游 4xx/5xx 大多是一段 HTML 错误页。原样透传会被当成清单，
+              // 播放器只会说"清单解析失败"，看不出真实原因（通常是签名过期）。
+              return json({
+                ok: false,
+                error: '上游清单返回 ' + upstream.status + '（多为签名过期，请重新取流）',
+              }, 502)
+            }
             const text = await upstream.text()
             const contentType = upstream.headers.get('content-type') || ''
-            const isPlaylist = text.startsWith('#EXTM3U') || contentType.includes('mpegurl')
-            if (!isPlaylist) {
-              // 不是清单就当二进制原样回，避免把分片当文本处理
-              return new Response(text, {
-                status: upstream.status,
-                headers: { 'content-type': contentType || 'application/octet-stream', 'cache-control': 'no-store' },
-              })
+            if (!text.startsWith('#EXTM3U')) {
+              // 状态码 200 但内容不是清单 —— 也是异常，不能当清单喂给播放器
+              return json({
+                ok: false,
+                error: '上游返回的不是 HLS 清单（content-type=' + contentType + '）',
+              }, 502)
             }
             const body = rewriteManifest(text, upstream.url || target, (abs, kind) =>
               PREFIX + '/' + kind + '?u=' + b64u(abs) + '&t=' + encodeURIComponent(token) + '&c=' + channel)

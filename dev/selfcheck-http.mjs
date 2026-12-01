@@ -108,10 +108,24 @@ let firstSegment = null
   const text = await res.text()
   check('清单 200', res.status === 200, String(res.status))
   check('是 m3u8', text.startsWith('#EXTM3U'))
-  check('分片已改写为代理地址', text.includes('/bili-live-api/media?u='))
-  check('包含 EXT-X-MAP 改写', text.includes('URI="/bili-live-api/media?u='))
-  const segmentLine = text.split('\n').find((line) => line.startsWith('/bili-live-api/media?u='))
-  firstSegment = segmentLine
+
+  // ★ 实测约 30% 的取流会返回主清单（master playlist），
+  //   此时清单里是 #EXT-X-STREAM-INF + 子清单地址，没有媒体分片。
+  //   这不是失败，是正确的中间层 —— 必须继续跟一层。
+  let mediaText = text
+  let mediaUrl = playUrl
+  if (text.includes('#EXT-X-STREAM-INF')) {
+    const variantLine = text.split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#'))
+    check('主清单的子清单已改写为代理', Boolean(variantLine) && variantLine.startsWith('/bili-live-api/hls?u='), variantLine)
+    mediaUrl = variantLine
+    const vres = await call(mediaUrl)
+    mediaText = await vres.text()
+    check('子清单 200', vres.status === 200, String(vres.status))
+  }
+
+  check('分片已改写为代理地址', mediaText.includes('/bili-live-api/media?u='))
+  check('包含 EXT-X-MAP 改写', mediaText.includes('URI="/bili-live-api/media?u='))
+  firstSegment = mediaText.split('\n').find((line) => line.startsWith('/bili-live-api/media?u='))
 }
 
 console.log('Range 媒体代理')

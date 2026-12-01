@@ -26,8 +26,11 @@ function check(name, condition, detail) {
 console.log('域白名单')
 check('放行 .bilivideo.com', hostAllowed('d1--cn-gotcha08.bilivideo.com'))
 check('放行 api.live.bilibili.com', hostAllowed('api.live.bilibili.com'))
+// 主清单的子清单在 smtcdns.net 上（实测约 30% 的取流会走这条路）
+check('放行 *.smtcdns.net', hostAllowed('9cb36d10bd61660d02645d485b554895.v.smtcdns.net'))
 check('拒绝 evil.com', !hostAllowed('evil.com'))
 check('拒绝后缀伪装', !hostAllowed('bilivideo.com.evil.com'))
+check('拒绝 smtcdns 伪装', !hostAllowed('smtcdns.net.evil.com'))
 check('拒绝裸 bilivideo.com', !hostAllowed('bilivideo.com'))
 
 console.log('通道请求头')
@@ -68,6 +71,18 @@ check('绝对分片 → 代理', (out.match(/PROXY\/media\//g) || []).length ===
 check('EXT-X-MAP URI 也改写', out.includes('URI="PROXY/media/'))
 check('子清单用 hls 路由', out.includes('PROXY/hls/'))
 check('EXTINF 值不丢', out.includes('#EXTINF:1.00,'))
+
+// 实测约 30% 的取流返回主清单，子清单在另一个 CDN 域上
+const master = [
+  '#EXTM3U',
+  '#EXT-X-VERSION:7',
+  '#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=2560000',
+  'https://9cb36d10bd61660d02645d485b554895.v.smtcdns.net/d1--cn-gotcha204-1.bilivideo.com/live-bvc/387511/live_1/index.m3u8?expires=1',
+].join('\n')
+const masterOut = rewriteManifest(master, base, (abs, kind) => `PROXY/${kind}/${encodeURIComponent(abs)}`)
+check('主清单的子清单被改写', masterOut.includes('PROXY/hls/'))
+check('主清单的子清单走 smtcdns 域', masterOut.includes('smtcdns.net'))
+check('主清单的 STREAM-INF 行保留', masterOut.includes('#EXT-X-STREAM-INF:PROGRAM-ID=1,BANDWIDTH=2560000'))
 
 console.log('画质档位')
 check('10000 = 原画', QN_LABEL[10000] === '原画')

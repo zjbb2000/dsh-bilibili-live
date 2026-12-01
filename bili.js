@@ -58,10 +58,20 @@ export function channelHeaders(channel, extra) {
   return headers
 }
 
-/** 域白名单：只放行 B 站。 */
+/**
+ * 域白名单：只放行 B 站自家 CDN。
+ *
+ * **`*.smtcdns.net` 必须在内。** 实测：app-room 的 HLS 入口约 30% 的次数返回的是
+ * **主清单（master playlist）**，它的子清单指向 `<hash>.v.smtcdns.net`（B 站自建 CDN 域），
+ * 不在这个白名单里就会 502 —— 表现是"有时能播、有时取流成功却黑屏"。
+ * 白名单收紧到只认 B 站域名，但不认具体某一个 CDN 家族。
+ */
 export function hostAllowed(hostname) {
   const h = String(hostname || '').toLowerCase()
-  return h === 'bilibili.com' || h.endsWith('.bilibili.com') || h.endsWith('.bilivideo.com')
+  return h === 'bilibili.com' ||
+    h.endsWith('.bilibili.com') ||
+    h.endsWith('.bilivideo.com') ||
+    h.endsWith('.smtcdns.net')
 }
 
 /** 官方房间信息。 */
@@ -200,6 +210,10 @@ export async function resolveStream(roomId, qn, codec) {
  * 改写 HLS 清单：把分片 / 子清单 / 初始化分片地址换成经本机代理的绝对地址。
  * 清单自身地址带签名，分片地址是相对的，浏览器直接解析会指向上游 CDN（跨域且拿不到头），
  * 所以必须在这里统一换成代理地址。
+ *
+ * **主清单也要能处理**：app-room 的入口有时返回 master playlist，
+ * 里面是一行 `#EXT-X-STREAM-INF:` + 一行子清单地址（绝对 URL，指向另一个 CDN 域）。
+ * 改写后子清单同样走 /hls，于是下一层继续被改写 —— 不需要在 Host 侧预先拆解层级。
  */
 export function rewriteManifest(text, baseUrl, wrap) {
   const base = new URL(baseUrl)
