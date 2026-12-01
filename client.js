@@ -1512,11 +1512,30 @@ window.__ModuleLoader__.load({
       if (s !== null) s.removeItem(CLOSED_KEY)
     }
 
-    /** 该会话里是否已经有本插件的 tab（含浮窗、其它 pane）。 */
+    /**
+     * 当前会话里是否已经有本插件的 tab（含浮窗、其它 pane）。
+     *
+     * ★ 重启后「入口在、面板空白」的根因（2026-12-01 第二次排查）：
+     * 宿主的 `right.openTabs` 来自 SidebarTabInventory，它构造时就把
+     * **localStorage 里所有会话**的旧布局读进快照（源码注释原话：
+     * "Read saved layouts once before the root service is published"、
+     * "open tab metadata across saved and adopted Sessions"）。
+     * 之前只按 `row.kind === KIND` 判断 —— 重启后上次运行遗留的旧会话记录
+     * 还在表里，于是误判"已经开着"，自动打开被跳过，而当前会话其实没有
+     * tab，右侧栏就是一片空白。
+     *
+     * 现在只认**当前挂载会话**（`right.mounted`）的记录：
+     *   - mounted 还没就绪（undefined）→ 旧布局更不能算数，视为没开过；
+     *   - 有 mounted → 只匹配该 sessionId 的行。
+     */
     function hasOpenTab(right) {
       const source = right && right.openTabs
       if (!source || typeof source.getSnapshot !== 'function') return false
-      return source.getSnapshot().some((row) => row.kind === KIND)
+      const mounted = right.mounted && typeof right.mounted.getSnapshot === 'function'
+        ? right.mounted.getSnapshot() : undefined
+      // 没有当前会话时，openTabs 里全可能是旧布局残留，绝不能据此抑制自动打开
+      if (mounted === undefined) return false
+      return source.getSnapshot().some((row) => row.kind === KIND && row.sessionId === mounted)
     }
 
     return {

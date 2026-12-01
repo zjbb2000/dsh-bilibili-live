@@ -79,7 +79,8 @@ for (const service of ['slots', 'sidebarRightTabs', 'sidebarRight']) {
 }
 
 // ── 假 ctx：记录所有注册意图 ──
-function makeCtx(initialLayout) {
+// mountedSession：当前屏幕上的会话；null 表示宿主尚未挂载会话。
+function makeCtx(initialLayout, mountedSession = 's-current') {
   const log = {
     tabTypes: [],
     slotRegistrations: [],
@@ -88,6 +89,7 @@ function makeCtx(initialLayout) {
   }
   const right = {
     openTabs: { getSnapshot: () => initialLayout ?? [] },
+    mounted: { getSnapshot: () => mountedSession },
     openTab: () => { log.openTabCalls += 1 },
     registerCloseHandler: (kind, handler) => {
       log.closeHandlers.push({ kind, handler })
@@ -316,19 +318,46 @@ if (b1.log.closeHandlers.length === 0) {
   check('用户主动关过 → 不再自动打开', b2.log.openTabCalls === 0, String(b2.log.openTabCalls))
 }
 
-// 场景 C：布局里已经有这个 tab（刷新恢复）→ 不该再开一次
+// 场景 C：当前会话里已经有这个 tab（刷新恢复）→ 不该再开一次
 storage.clear()
-const c = makeCtx([{ sessionId: 's1', tabId: 'tab1', kind: 'bili-live', contentId: 'sidebar://bili-live' }])
+const c = makeCtx([{ sessionId: 's-current', tabId: 'tab1', kind: 'bili-live', contentId: 'sidebar://bili-live' }])
 mod.apply(c.ctx)
 await new Promise((r) => setTimeout(r, 700))
-check('布局里已有本 tab → 不重复打开', c.log.openTabCalls === 0, String(c.log.openTabCalls))
+check('当前会话里已有本 tab → 不重复打开', c.log.openTabCalls === 0, String(c.log.openTabCalls))
 
 // 场景 D：别的 kind 开着 → 仍然应该打开
 storage.clear()
-const d = makeCtx([{ sessionId: 's1', tabId: 'tab1', kind: 'browser', contentId: 'https://x' }])
+const d = makeCtx([{ sessionId: 's-current', tabId: 'tab1', kind: 'browser', contentId: 'https://x' }])
 mod.apply(d.ctx)
 await new Promise((r) => setTimeout(r, 700))
 check('只有别的 kind → 仍然自动打开', d.log.openTabCalls === 1, String(d.log.openTabCalls))
+
+// ★ 场景 E：重启后 openTabs 里只有**旧会话**的 bili-live 记录 → 仍应自动打开
+// 这是「重启后入口在、面板空白」的直接回归点：SidebarTabInventory 构造时
+// 把 localStorage 里所有会话的旧布局都读进 openTabs，旧 kind 记录不能
+// 当成当前会话已经开着。
+storage.clear()
+const e = makeCtx([{ sessionId: 's-old-from-last-run', tabId: 'tab-old', kind: 'bili-live', contentId: 'sidebar://bili-live' }], 's-new-current')
+mod.apply(e.ctx)
+await new Promise((r) => setTimeout(r, 700))
+check('只有旧会话的 bili-live 记录 → 仍自动打开（重启空白回归）', e.log.openTabCalls === 1, String(e.log.openTabCalls))
+
+// 场景 F：当前会话有 bili-live，旧会话也有 → 不重复打开
+storage.clear()
+const f = makeCtx([
+  { sessionId: 's-old', tabId: 'tab-old', kind: 'bili-live', contentId: 'sidebar://bili-live' },
+  { sessionId: 's-current', tabId: 'tab-new', kind: 'bili-live', contentId: 'sidebar://bili-live' },
+], 's-current')
+mod.apply(f.ctx)
+await new Promise((r) => setTimeout(r, 700))
+check('当前会话已有 + 旧会话也有 → 不重复打开', f.log.openTabCalls === 0, String(f.log.openTabCalls))
+
+// 场景 G：宿主还没挂载会话（mounted=undefined）→ 不靠旧布局抑制，仍自动打开
+storage.clear()
+const g = makeCtx([{ sessionId: 's-old', tabId: 'tab-old', kind: 'bili-live', contentId: 'sidebar://bili-live' }], undefined)
+mod.apply(g.ctx)
+await new Promise((r) => setTimeout(r, 700))
+check('mounted 未就绪 → 不拿旧布局当依据，仍自动打开', g.log.openTabCalls === 1, String(g.log.openTabCalls))
 
 console.log(failed === 0 ? '\n全部通过' : `\n${failed} 项失败`)
 process.exitCode = failed === 0 ? 0 : 1
