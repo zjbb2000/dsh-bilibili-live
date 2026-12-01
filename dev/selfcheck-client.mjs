@@ -215,6 +215,26 @@ console.log('弹幕层：开关是持久化的，而且开关本身永远看得�
   check('打开后单例状态为 true', danmaku.enabled === true)
 }
 
+console.log('弹幕层：关掉的语义必须是「彻底关掉」')
+{
+  const source = readFileSync(CLIENT, 'utf8')
+  const body = /function setDanmakuEnabled\(value\) \{([\s\S]*?)\n    \}/.exec(source)
+  check('找得到 setDanmakuEnabled', Boolean(body))
+  const text = body ? body[1] : ''
+
+  // 只藏 canvas 而让 SSE 继续跑 = 用户说不要还在偷流量，且 Host 侧引用计数永远不归零
+  check('关掉时断开 SSE（不只是藏 canvas）', /disconnectDanmaku\(\)/.test(text))
+  check('关掉时清空在飞内容', /danmaku\.clear\(\)/.test(text))
+  check('关掉时停 rAF', /stopLoop\(\)/.test(text))
+  check('重新打开用 player.roomId（danmaku.roomId 已被清空）',
+    /connectDanmaku\(player\.roomId\)/.test(text))
+
+  // 键名必须与 INITIAL_UI 里的一致，否则 UI state 收不到（看着对、其实没更新）
+  check('emit 的键名是 danmakuEnabled（与 INITIAL_UI 一致）',
+    /emit\(\{ danmakuEnabled: danmaku\.enabled \}\)/.test(text))
+  check('没有发一个叫 enabled 的野键', !/emit\(\{ enabled:/.test(text))
+}
+
 console.log('弹幕层：静态契约（§6.1 类型一.1 那个「点不到暂停键」的回归点）')
 {
   // 这些是"必须写在源码里"的东西，跑不出运行时行为，但漏了就是又踩一次老坑。

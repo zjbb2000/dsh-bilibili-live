@@ -971,19 +971,32 @@ window.__ModuleLoader__.load({
       ctx.closePath()
     }
 
-    /** 开关弹幕：清屏 + 停/启 SSE 之外的一切都由这个函数说了算。 */
+    /**
+     * 开关弹幕。
+     *
+     * 关掉的语义是**彻底关掉**：断开 SSE + 清空 + 停 rAF。
+     * 只藏 canvas 而让连接继续跑，等于用户明说不要还在偷流量；
+     * 而且 Host 侧的引用计数会一直认为"有人在看"，上游 WS 永远不断。
+     *
+     * 重新打开时用 `player.roomId`（当前在播的房间），不是 `danmaku.roomId` ——
+     * 后者已经被 disconnectDanmaku() 清空了。
+     */
     function setDanmakuEnabled(value) {
       danmaku.enabled = Boolean(value)
       writeEnabledPref(danmaku.enabled)
       if (danmaku.canvas) danmaku.canvas.style.display = danmaku.enabled ? 'block' : 'none'
       if (!danmaku.enabled) {
+        disconnectDanmaku()
         stopLoop()
         danmaku.clear()
-      } else if (danmaku.roomId) {
-        connectDanmaku(danmaku.roomId)
+      } else {
+        if (player.roomId) connectDanmaku(player.roomId)
         ensureLoop()
       }
-      danmaku.emit({ enabled: danmaku.enabled })
+      // ★ 键名必须是 INITIAL_UI 里那个（danmakuEnabled）。
+      //   写成 `enabled` 的话 UI state 里永远收不到这条更新 ——
+      //   按钮之所以看着还对，是因为它直接读单例；这种"看起来对"最容易埋雷。
+      danmaku.emit({ danmakuEnabled: danmaku.enabled })
     }
 
     /** 关掉弹幕流（换台、停止、隐藏、卸载时都要调）。 */
