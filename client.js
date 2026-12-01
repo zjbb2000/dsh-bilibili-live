@@ -565,7 +565,8 @@ window.__ModuleLoader__.load({
       source: null,        // EventSource
       status: 'idle',      // idle | connecting | connected | reconnecting | offline | error | unauthenticated
       detail: '',
-      popularity: 0,
+      popularity: 0,      // op=3 心跳回复里那个值：实测某些房间恒为 1，仅供参考，不上界面
+      watched: '',        // WATCHED_CHANGE 的「N 万人看过」，这才是能看的数
       received: 0,
       dropped: 0,
       items: [],           // 在飞的滚动弹幕
@@ -594,6 +595,9 @@ window.__ModuleLoader__.load({
         this.received = 0
         this.dropped = 0
         this.popularity = 0
+        // 换台必须把「看过人数」一起清掉，否则新房间会短暂显示上一个房间的数
+        this.watched = ''
+        this.emit({ watched: '' })
         if (this.ctx && this.canvas) {
           const { width, height } = this.canvas.getBoundingClientRect()
           this.ctx.clearRect(0, 0, width, height)
@@ -692,14 +696,13 @@ window.__ModuleLoader__.load({
       if (!ctx) return
 
       if (event.kind === 'watched') {
-        danmaku.popularity = event.num
-        danmaku.emit({ popularity: event.num })
+        // 实测：op=3 心跳回复里那个人气值在部分房间恒为 1（B 站自己标了"已废弃"），
+        // 显示"人气 1"比不显示更糟。WATCHED_CHANGE 才是真数据。
+        danmaku.watched = event.text || (event.num ? event.num + '' : '')
+        danmaku.emit({ watched: danmaku.watched })
         return
       }
-      if (event.kind === 'fans') {
-        danmaku.emit({ popularity: danmaku.popularity })
-        return
-      }
+      if (event.kind === 'fans') return
       if (event.kind === 'superchat-delete') {
         danmaku.ticker = danmaku.ticker.filter((row) => !event.ids.includes(row.id))
         return
@@ -984,7 +987,7 @@ window.__ModuleLoader__.load({
       danmaku.status = 'idle'
       danmaku.detail = ''
       // 连接断了就不该继续画：残留的"已连接"状态会让人以为弹幕还活着
-      danmaku.emit({ danmakuStatus: 'idle', danmakuDetail: '', popularity: 0 })
+      danmaku.emit({ danmakuStatus: 'idle', danmakuDetail: '', watched: '' })
     }
 
     /**
@@ -1039,7 +1042,7 @@ window.__ModuleLoader__.load({
         let payload = {}
         try { payload = JSON.parse(message.data) } catch { return }
         danmaku.popularity = payload.popularity || 0
-        danmaku.emit({ popularity: danmaku.popularity })
+        // 不上界面：见 pushDanmaku 里 watched 那段注释
       })
       source.onerror = () => {
         // EventSource 自己会重连；这里只负责把状态说清楚。
@@ -1069,7 +1072,7 @@ window.__ModuleLoader__.load({
       danmakuStatus: 'idle',
       danmakuDetail: '',
       danmakuEnabled: danmaku.enabled,
-      popularity: 0,
+      watched: '',
     }
 
     /**
@@ -1370,7 +1373,7 @@ window.__ModuleLoader__.load({
         h('div', { style: S.row, 'aria-live': 'polite' },
           h('span', { style: S.meta }, '弹幕'),
           h('span', { style: danmakuStatusStyle(ui.danmakuStatus) }, danmakuStatusText(ui.danmakuStatus)),
-          ui.popularity > 0 && h('span', { style: S.meta }, ' · 人气 ' + ui.popularity),
+          ui.watched && h('span', { style: S.meta }, ' · ' + ui.watched),
           ui.danmakuDetail && h('span', { style: S.meta }, ' · ' + ui.danmakuDetail),
         ),
 
