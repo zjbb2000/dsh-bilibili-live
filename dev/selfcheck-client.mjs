@@ -47,6 +47,7 @@ globalThis.window.__ModuleLoader__ = {
 }
 
 const fakeReact = {
+  Component: class { constructor(props) { this.props = props; this.state = {} } render() { return null } },
   createElement: () => null,
   useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
   useEffect: () => {},
@@ -138,6 +139,16 @@ check('注册了 body', bodyReg !== undefined)
 check('注册了 title', titleReg !== undefined)
 check('body 的 key 等于 definition.id', bodyReg && bodyReg.key === def.id, bodyReg && bodyReg.key)
 check('title 的 key 等于 definition.id', titleReg && titleReg.key === def.id, titleReg && titleReg.key)
+
+// ★「面板一片空白」回归点：body 必须挂在本地 ErrorBoundary 后面，
+// 否则任何渲染错误冒泡到宿主 SlotErrorBoundary 都会被 abdicate 成空白 deadCell。
+{
+  const src = readFileSync(CLIENT, 'utf8')
+  check('定义了本地 ErrorBoundary', /class PlayerBodyBoundary extends React\.Component/.test(src))
+  check('有 getDerivedStateFromError（捕获渲染错误）', /static getDerivedStateFromError/.test(src))
+  check('body 注册用的是 SafePlayerBody（包了 ErrorBoundary）',
+    /key: TAB_ID \}, SafePlayerBody\)/.test(src))
+}
 
 console.log('关闭处理器')
 check('注册了关闭处理器', log.closeHandlers.length === 1, String(log.closeHandlers.length))
@@ -293,6 +304,12 @@ console.log('弹幕层：静态契约（§6.1 类型一.1 那个「点不到暂�
   check('canvas 按视频真实比例取内接矩形（弹幕不飘到黑边上）',
     /videoWidth/.test(source) && /contentWidth/.test(source))
   check('轨道满时丢弃而不是排队', /danmaku\.dropped \+= 1/.test(source))
+
+  // ★「入口在、面板一片空白」回归点：attachDanmaku 的 useEffect 里
+  // resizeObserver.observe(stage) 引用了不存在的 stage → ReferenceError →
+  // 宿主 SlotErrorBoundary 把整块渲染成空 div。必须用传入的 layer。
+  check('ResizeObserver 观察的是 layer 而不是未定义的 stage',
+    /resizeObserver\.observe\(layer\)/.test(source) && !/resizeObserver\.observe\(stage\)/.test(source))
 }
 
 console.log('自动打开策略')

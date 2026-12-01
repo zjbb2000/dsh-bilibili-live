@@ -843,7 +843,11 @@ window.__ModuleLoader__.load({
 
       if (typeof window.ResizeObserver === 'function') {
         resizeObserver = new window.ResizeObserver(() => syncCanvasBox())
-        resizeObserver.observe(stage)
+        // ★ 修复：这里原本写的是 observe(stage)，但 attachDanmaku 的作用域里
+        // 没有 stage 变量（它只是 syncCanvasBox 里的局部名）。useEffect 一执行
+        // 就抛 ReferenceError，被宿主 SlotErrorBoundary 捕获后整块渲染成空白 div
+        // —— 就是"入口在、面板一片空白"的直接原因。要观察的是传入的 layer。
+        resizeObserver.observe(layer)
       }
     }
 
@@ -1480,6 +1484,46 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 本地错误边界：body 里任何渲染 / useEffect 抛错，都在这里兜住，
+     * 显示一段可读的错误，而不是让错误冒泡到宿主的 SlotErrorBoundary。
+     *
+     * 宿主对 keyed entry 的崩溃处理是 **abdicate**（scoped-slots.tsx 的
+     * onEntryError + ridger 的 reportEntryError），会把整格换成没有内容的
+     * deadCell —— 用户看到的就是"面板一片空白，什么都没有"，连报错都没有。
+     * 有了这层边界，即便将来某个 hook（比如 useTabInfo）在极端时序下抛错，
+     * 用户也能看到明确提示，而不是对着空白发懵。
+     */
+    class PlayerBodyBoundary extends React.Component {
+      constructor(props) {
+        super(props)
+        this.state = { error: null }
+      }
+      static getDerivedStateFromError(error) {
+        return { error }
+      }
+      componentDidCatch(error) {
+        console.error('[dsh-bili-live] 面板渲染失败：', error)
+      }
+      render() {
+        if (this.state.error) {
+          return h('div', { style: { ...S.root, gap: 10 } },
+            h('div', { style: { ...S.err, fontSize: 13 } },
+              '面板渲染出错：' + String(this.state.error && this.state.error.message || this.state.error)),
+            h('div', { style: S.meta }, '请把这条信息反馈给插件开发者；可尝试刷新页面或关闭后从 guide 重新打开。'),
+            h('button', {
+              style: S.btn,
+              onClick: () => { try { window.location.reload() } catch { /* 忽略 */ } },
+            }, '刷新页面'),
+          )
+        }
+        return this.props.children
+      }
+    }
+    function SafePlayerBody(props) {
+      return h(PlayerBodyBoundary, null, h(PlayerBody, props))
+    }
+
+    /**
      * 自动打开的策略：**用户没主动关过就打开。**
      *
      * 早期版本用的是「开过一次就不再开」，结果是用户一旦关掉 tab，
@@ -1583,7 +1627,7 @@ window.__ModuleLoader__.load({
 
         // ── 2. body 与标题（key 必须等于 definition.id）──
         ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () =>
-          ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID }, PlayerBody)))
+          ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID }, SafePlayerBody)))
 
         ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () =>
           ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: TAB_ID }, TitleChip)))
