@@ -13,9 +13,8 @@
  *   - 验证 client 是否加载只能查 slot occupants，curl 打 /plugins 是 401 假象。
  */
 
-import { createHash, randomBytes } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -30,37 +29,20 @@ import {
 export const name = 'dsh-bili-live'
 
 /**
- * 令牌落盘位置：`$DSH_HOME/storages/dsh-bili-live/api-token`。
+ * `webServer` 提供 HTTP 路由，`connection` 提供**鉴权**。
  *
- * 用 DSH_HOME 而不是包目录 —— 包是被 link 进 profile 的源码目录，
- * 往里写状态文件会污染 git 工作区。
+ * 鉴权不再自己造令牌，而是直接用 DSH 自己的会话凭据 ——
+ * `ctx.connection.requestRejection(request)` 会施加与 `/api` 完全相同的
+ * Host/Origin 围栏 + 签名 cookie 校验（`BrowserAuth.isAuthenticated`：
+ * HMAC-SHA256 签名、绑定 authority、有有效期、签名密钥持久化在 credentials 里）。
+ *
+ * 为什么不再自造令牌（两轮踩坑的结论）：
+ *   1. 每进程随机生成 → 每次插件重载就让所有已打开页面失效；
+ *   2. 落盘持久化 → 又引入了"注入到底有没有到达页面"这个额外的失败点，
+ *      排查成本远高于它带来的那点隔离收益。
+ * DSH 已经付过这份成本，直接复用。
  */
-function tokenPath() {
-  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
-  return join(home, 'storages', 'dsh-bili-live', 'api-token')
-}
-
-/** 读取已有令牌；没有就生成一个并落盘（0600）。读失败则退回内存令牌，不阻塞插件加载。 */
-async function loadOrCreateToken() {
-  const file = tokenPath()
-  try {
-    const existing = (await readFile(file, 'utf8')).trim()
-    if (/^[0-9a-f]{32}$/.test(existing)) return existing
-  } catch {
-    // 首次运行或文件不可读，往下生成
-  }
-  const fresh = randomBytes(16).toString('hex')
-  try {
-    await mkdir(dirname(file), { recursive: true })
-    await writeFile(file, fresh + '\n', { mode: 0o600 })
-  } catch (e) {
-    console.warn('[dsh-bili-live] 令牌无法落盘，本次使用进程内令牌：' + (e && e.message))
-  }
-  return fresh
-}
-
-/** webServer 提供 HTTP 路由能力。 */
-export const inject = ['webServer']
+export const inject = ['webServer', 'connection']
 
 const PREFIX = '/bili-live-api'
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -88,19 +70,13 @@ function badRoom(roomId) {
 
 export async function apply(ctx) {
   /**
-   * 令牌：**必须跨 Host 重启保持稳定**，否则每次改插件/重装都会让所有已打开的页面失效。
+   * 令牌：**不再自己生成**。
    *
-   * 之前的实现是每进程 `randomBytes()` —— 后果是"重装插件后用户点播放，
-   * 界面停在『令牌无效，请刷新页面』"，而用户并不知道自己需要刷新。
-   * 现在令牌落盘到 profile 目录，重启后仍是同一个值。
-   *
-   * 安全边界没有变化：令牌只经 index injection 下发到页面，
-   * 本机其它进程拿不到；磁盘上文件权限 0600。
+   * 改成直接用 DSH 的会话凭据后，这里只剩一个给前端看的版本标记 ——
+   * 前端不需要任何密钥就能调 API（浏览器会自动带上 `dsh-auth-*` cookie）。
    */
-  const token = await loadOrCreateToken()
-
   ctx.effect(() => ctx.on('webserver/index-inject', (table) => {
-    table.push({ kind: 'global', name: '__DSH_BILI_LIVE__', value: { token, prefix: PREFIX } })
+    table.push({ kind: 'global', name: '__DSH_BILI_LIVE__', value: { prefix: PREFIX } })
   }))
 
   ctx.effect(() =>
@@ -110,23 +86,33 @@ export async function apply(ctx) {
       resource: async (request) => {
         const url = new URL(request.url)
         const route = url.pathname.slice(PREFIX.length) || '/'
-        const given = url.searchParams.get('t') || request.headers.get('x-bili-live-token') || ''
 
-        // ── 健康检查：不校验令牌，便于排查（不返回任何凭据或流地址）──
+        // ── 健康检查：不鉴权，便于排查（不返回任何凭据或流地址）──
         if (route === '/ping') {
           return json({ ok: true, version: '0.2.0', at: Date.now(), origin: originOf(ctx) })
         }
 
-        // ── 令牌校验：其余路由一律要 ──
-        //
-        // 页面里注入的令牌会随页面一起存活；Host 重启后页面上的那份可能已经过时。
-        // 这里回 409 并给出明确文案，让前端能提示"请刷新页面"，而不是含糊的 403。
-        if (given !== token) {
+        /**
+         * ── 鉴权：复用 DSH 的浏览器会话凭据 ──
+         *
+         * `requestRejection` 施加的正是 `/api` 那一套：
+         * Host/Origin 围栏（防 DNS rebinding）+ `dsh-auth-*` 签名 cookie
+         * （HMAC-SHA256、绑定 authority、带有效期）。
+         *
+         * 关键性质：**cookie 不会因为插件重载而失效**，
+         * 因为签名密钥持久化在 credentials 里，不是进程内随机值。
+         * 这正是之前那两轮 bug 的根源。
+         *
+         * 必须用 `ctx.get('connection')` 取：这是可选依赖，缺失时降级为"拒绝"，
+         * 绝不能因为取不到鉴权服务就变成开放代理。
+         */
+        const rejection = rejectUnauthenticated(ctx, request)
+        if (rejection !== undefined) {
           return json({
             ok: false,
-            error: '插件已重载，令牌已更新，请刷新页面',
-            reason: 'stale-token',
-          }, 409)
+            error: '需要先通过 DSH 的页面登录，请从 DSH 主窗口打开本页面',
+            reason: 'unauthenticated',
+          }, rejection)
         }
 
         // ── hls.js：自建路由，理由见文件头注释 ──
@@ -192,7 +178,7 @@ export async function apply(ctx) {
           const { stream, channel, notes } = resolved
           const wrap = (target) =>
             PREFIX + '/' + (stream.format === 'flv' ? 'media' : 'hls') +
-            '?u=' + b64u(target) + '&t=' + encodeURIComponent(token) + '&c=' + channel
+            '?u=' + b64u(target) + '&c=' + channel
 
           return json({
             ok: true,
@@ -241,7 +227,7 @@ export async function apply(ctx) {
               }, 502)
             }
             const body = rewriteManifest(text, upstream.url || target, (abs, kind) =>
-              PREFIX + '/' + kind + '?u=' + b64u(abs) + '&t=' + encodeURIComponent(token) + '&c=' + channel)
+              PREFIX + '/' + kind + '?u=' + b64u(abs) + '&c=' + channel)
             return new Response(body, {
               headers: {
                 'content-type': 'application/vnd.apple.mpegurl',
@@ -298,5 +284,27 @@ function originOf(ctx) {
     return ctx.webServer.getOrigin()
   } catch {
     return undefined
+  }
+}
+
+/**
+ * 用 DSH 自己的会话凭据鉴权一个 Web 路由。
+ *
+ * @returns 401/403 表示应当拒绝；undefined 表示可以放行。
+ *
+ * 取不到 `connection` 时**一律拒绝**（返回 401）：
+ * 宁可功能不可用，也不能让 `/bili-live-api` 变成一个
+ * 任何本机进程都能用的、带 B 站请求能力的开放代理。
+ */
+function rejectUnauthenticated(ctx, request) {
+  const connection = ctx.get('connection')
+  if (!connection || typeof connection.requestRejection !== 'function') return 401
+  try {
+    // 传入被剥离的 headers：resource 拿到的是 Fetch Request，headers 是 Headers 实例，
+    // requestRejection 两种形态都接受。
+    return connection.requestRejection({ headers: request.headers })
+  } catch (e) {
+    console.warn('[dsh-bili-live] 鉴权检查抛错，按拒绝处理：' + (e && e.message))
+    return 401
   }
 }

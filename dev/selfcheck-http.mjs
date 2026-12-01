@@ -3,7 +3,8 @@
  *
  *   node dev/selfcheck-http.mjs
  *
- * 覆盖：令牌校验、/room、/play-url、/hls 清单重写、/media Range 代理、白名单拒斥、hls.js 投放。
+ * 覆盖：鉴权（复用 DSH 的 connection.requestRejection）、/room、/play-url、
+ *       /hls 清单重写、/media Range 代理、白名单拒斥、hls.js 投放。
  */
 
 import { apply } from '../index.js'
@@ -18,28 +19,59 @@ function check(name, condition, detail) {
   console.log('  ✗ ' + name + (detail === undefined ? '' : ' → ' + detail))
 }
 
-// ── 假 ctx：只实现本插件用到的 effect / on / webServer.register ──
+// ── 假 ctx：effect / on / webServer.register / connection ──
+//
+// connection 用真实的拒绝语义模拟：只有带着"已登录"标记的请求才放行。
+// 真实实现是 `BrowserAuth.isAuthenticated`（签名 cookie），
+// 这里不需要复刻密码学，只需要复刻"拒绝 or 放行"这个契约。
+const SESSION_HEADER = 'cookie'
+const SESSION_VALUE = 'dsh-auth-test=valid'
+
+function fakeConnection(headers) {
+  const raw = headers instanceof Headers ? headers.get(SESSION_HEADER) : headers[SESSION_HEADER]
+  return raw === SESSION_VALUE ? undefined : 401
+}
+
 let resource
 let injectListener
 const disposers = []
-const ctx = {
-  effect(factory) {
-    const dispose = factory()
-    if (typeof dispose === 'function') disposers.push(dispose)
-    return dispose
-  },
-  on(event, listener) {
-    if (event === 'webserver/index-inject') injectListener = listener
-    return () => {}
-  },
-  webServer: {
-    register(route) {
-      resource = route.resource
-      return () => { resource = undefined }
+/**
+ * 造一个假 ctx。
+ * @param sink 可选：把本次注册到的 resource / inject 监听器交给调用方，
+ *             便于在同一个脚本里"重启"一次（再 apply 一遍）。
+ */
+function makeCtx(sink) {
+  const c = {
+    effect(factory) {
+      const dispose = factory()
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return dispose
     },
-    getOrigin: () => 'http://127.0.0.1:65020',
-  },
+    on(event, listener) {
+      if (event === 'webserver/index-inject') {
+        injectListener = listener
+        if (sink) sink.inject = listener
+      }
+      return () => {}
+    },
+    webServer: {
+      register(route) {
+        resource = route.resource
+        if (sink) sink.resource = route.resource
+        return () => { resource = undefined }
+      },
+      getOrigin: () => 'http://127.0.0.1:65020',
+    },
+    get(name) {
+      if (name === 'connection') {
+        return { requestRejection: (req) => fakeConnection(req.headers) }
+      }
+      return undefined
+    },
+  }
+  return c
 }
+const ctx = makeCtx()
 
 await apply(ctx)
 check('apply 注册了 prefix 路由', typeof resource === 'function')
@@ -47,34 +79,59 @@ check('apply 注册了 prefix 路由', typeof resource === 'function')
 const table = []
 injectListener(table)
 const injected = table.find((row) => row.kind === 'global' && row.name === '__DSH_BILI_LIVE__')
-check('index injection 下发令牌', Boolean(injected && injected.value.token))
-const token = injected.value.token
+check('index injection 只下发前缀，不下发任何密钥', Boolean(injected) && injected.value.token === undefined)
 const origin = 'http://127.0.0.1:65020'
 
+// 已登录请求：带会话 cookie
+const AUTH = { cookie: SESSION_VALUE }
 const call = (path, headers) =>
-  resource(new Request(origin + path, { headers: headers || {} }))
+  resource(new Request(origin + path, { headers: headers || AUTH }))
 
 const callJson = async (path, headers) => {
   const res = await call(path, headers)
   return { status: res.status, body: await res.json() }
 }
 
-const t = (path) => path + (path.includes('?') ? '&' : '?') + 't=' + token
+const t = (path) => path
 
-console.log('令牌与基础路由')
+console.log('鉴权与基础路由')
 {
-  const ping = await callJson('/bili-live-api/ping')
-  check('/ping 免令牌', ping.status === 200 && ping.body.ok === true, JSON.stringify(ping.body))
-  const denied = await callJson('/bili-live-api/room?roomId=6')
-  // 409 + reason=stale-token：前端据此区分"没带令牌"和"令牌过期了，请刷新页面"
-  check('无令牌/旧令牌 → 409', denied.status === 409, String(denied.status))
-  check('409 带 stale-token 标记', denied.body && denied.body.reason === 'stale-token', JSON.stringify(denied.body))
-  const headerToken = await callJson('/bili-live-api/room?roomId=6', { 'x-bili-live-token': token })
-  check('令牌也可走请求头', headerToken.status === 200, String(headerToken.status))
+  const ping = await callJson('/bili-live-api/ping', {})
+  check('/ping 免鉴权', ping.status === 200 && ping.body.ok === true, JSON.stringify(ping.body))
+
+  // 未登录：必须拒绝，且绝不能变成开放代理
+  const denied = await callJson('/bili-live-api/room?roomId=6', {})
+  check('未登录 → 401', denied.status === 401, String(denied.status))
+  check('401 带 unauthenticated 标记', denied.body && denied.body.reason === 'unauthenticated', JSON.stringify(denied.body))
+  const deniedFlow = await callJson('/bili-live-api/play-url?roomId=6', {})
+  check('未登录时取流也被拒', deniedFlow.status === 401, String(deniedFlow.status))
+  const deniedAsset = await call('/bili-live-api/asset/hls.min.js', {})
+  check('未登录时 hls.js 也被拒', deniedAsset.status === 401, String(deniedAsset.status))
+  await deniedAsset.arrayBuffer()
+
+  // 已登录：放行
+  const allowed = await callJson('/bili-live-api/room?roomId=6')
+  check('已登录 → 200', allowed.status === 200, String(allowed.status))
   const badRoom = await callJson(t('/bili-live-api/room?roomId=abc'))
   check('非数字房间号 400', badRoom.status === 400, String(badRoom.status))
   const unknown = await callJson(t('/bili-live-api/nope'))
   check('未知路由 404', unknown.status === 404, String(unknown.status))
+}
+
+console.log('取不到 connection 服务时必须拒绝（不能降级成开放代理）')
+{
+  let resource2
+  let inject2
+  const bare = {
+    effect(f) { return f() },
+    on(e, l) { if (e === 'webserver/index-inject') inject2 = l; return () => {} },
+    webServer: { register(r) { resource2 = r.resource; return () => {} }, getOrigin: () => origin },
+    get() { return undefined },
+  }
+  await apply(bare)
+  const res = await resource2(new Request(origin + '/bili-live-api/play-url?roomId=6', { headers: AUTH }))
+  check('无 connection 服务 → 401（默认拒绝）', res.status === 401, String(res.status))
+  await res.arrayBuffer()
 }
 
 console.log('hls.js 投放')
@@ -132,7 +189,7 @@ let firstSegment = null
 
 console.log('Range 媒体代理')
 if (firstSegment) {
-  const ranged = await call(firstSegment, { range: 'bytes=0-2047' })
+  const ranged = await call(firstSegment, { range: 'bytes=0-2047', ...AUTH })
   check('分片 206', ranged.status === 206, String(ranged.status))
   check('回透 Content-Range', Boolean(ranged.headers.get('content-range')))
   check('Content-Length = 2048', ranged.headers.get('content-length') === '2048', ranged.headers.get('content-length'))
@@ -145,24 +202,18 @@ if (firstSegment) {
   await whole.arrayBuffer()
 }
 
-console.log('令牌跨重启稳定（修复：重装插件后页面里的令牌必须还有效）')
+console.log('插件重载后已打开的页面仍可用（前两轮 bug 的回归点）')
 {
-  // 同一 DSH_HOME 下重新 apply 一次，模拟 Host 重启
-  let resource2
-  let inject2
-  const ctx2 = {
-    effect(factory) { return factory() },
-    on(event, listener) { if (event === 'webserver/index-inject') inject2 = listener; return () => {} },
-    webServer: { register(route) { resource2 = route.resource; return () => {} }, getOrigin: () => 'http://127.0.0.1:65020' },
-  }
-  await apply(ctx2)
-  const table2 = []
-  inject2(table2)
-  const token2 = table2.find((row) => row.kind === 'global' && row.name === '__DSH_BILI_LIVE__').value.token
-  check('重启后令牌不变', token2 === token, token2.slice(0, 8) + ' vs ' + token.slice(0, 8))
-  // 用"旧"令牌仍然能访问，这才是用户真正需要的行为
-  const res = await resource2(new Request(origin + '/bili-live-api/room?roomId=6&t=' + token))
-  check('旧令牌在重启后仍然有效', res.status === 200, String(res.status))
+  // 重新 apply 一次，模拟 install_bundle 造成的 Host 重启
+  const sink = {}
+  await apply(makeCtx(sink))
+  const resource2 = sink.resource
+  check('重载后仍注册了路由', typeof resource2 === 'function')
+
+  // 关键：同一个会话 cookie 在重载后照样通过 —— 因为鉴权用的是 DSH 的凭据，
+  // 不是任何进程内随机值。
+  const res = await resource2(new Request(origin + '/bili-live-api/room?roomId=6', { headers: AUTH }))
+  check('重载后已登录页面仍返回 200', res.status === 200, String(res.status))
   await res.json()
 }
 

@@ -23,34 +23,38 @@ window.__ModuleLoader__.load({
     const TAB_ID = 'dsh-bili-live'
     const KIND = 'bili-live'
 
-    /** 页面级配置：Host 注入的一次性令牌。 */
+    /** 路由前缀（Host 可经 index injection 覆盖；没有就用默认值）。 */
     const config = () => {
       const g = window.__DSH_BILI_LIVE__
-      return { token: (g && g.token) || '', prefix: (g && g.prefix) || '/bili-live-api' }
+      return { prefix: (g && g.prefix) || '/bili-live-api' }
     }
 
-    /** 带令牌的 API 调用。 */
     /**
-     * 带令牌的 API 调用。
+     * 调 Host 的 API。
      *
-     * 页面里注入的令牌在 Host 重启后会失效（理论上现在已落盘持久化，
-     * 但仍要处理"改了令牌文件"或"页面比 Host 更老"的情况）。
-     * 409 + reason=stale-token 就是那个信号 —— 把它翻译成用户能照做的动作。
+     * **不需要任何令牌**：鉴权走 DSH 自己的浏览器会话 cookie
+     * （`dsh-auth-*`，浏览器会自动带上），Host 侧用
+     * `ctx.connection.requestRejection()` 校验。
+     *
+     * 这修掉了之前两轮 bug 的根：自造令牌在插件重载后就失效，
+     * 而 DSH 的 cookie 签名密钥持久化在 credentials 里，重载不受影响。
      */
     async function apiGet(path, params) {
-      const { token, prefix } = config()
+      const { prefix } = config()
       const qs = new URLSearchParams(params || {})
-      qs.set('t', token)
-      const res = await fetch(prefix + path + '?' + qs.toString(), { headers: { accept: 'application/json' } })
+      const res = await fetch(prefix + path + '?' + qs.toString(), {
+        headers: { accept: 'application/json' },
+        credentials: 'same-origin',
+      })
       if (!res.ok) {
         const text = await res.text().catch(() => '')
         let parsed = null
         try { parsed = JSON.parse(text) } catch { /* 非 JSON 响应 */ }
-        if (res.status === 409 || (parsed && parsed.reason === 'stale-token')) {
+        if (res.status === 401 || res.status === 403 || (parsed && parsed.reason === 'unauthenticated')) {
           return {
             ok: false,
-            staleToken: true,
-            error: '插件刚被重新加载，当前页面的令牌已过期。请刷新页面（⌘R / Ctrl+R）后重试。',
+            unauthenticated: true,
+            error: '这个页面没有通过 DSH 的登录校验。请从 DSH 主窗口重新打开，或刷新页面（⌘R / Ctrl+R）。',
           }
         }
         return parsed || { ok: false, error: 'HTTP ' + res.status + ' ' + text.slice(0, 120) }
@@ -248,13 +252,14 @@ window.__ModuleLoader__.load({
     function loadHlsLib() {
       if (window.Hls) return Promise.resolve(window.Hls)
       if (player.hlsLoading) return player.hlsLoading
-      const { token, prefix } = config()
+      const { prefix } = config()
       player.hlsLoading = new Promise((resolve, reject) => {
         const script = document.createElement('script')
-        script.src = prefix + '/asset/hls.min.js?t=' + encodeURIComponent(token)
+        // 不带令牌：鉴权靠 DSH 的会话 cookie，浏览器自动带上
+        script.src = prefix + '/asset/hls.min.js'
         script.async = true
         script.onload = () => (window.Hls ? resolve(window.Hls) : reject(new Error('hls.js 已加载但无 Hls 全局')))
-        script.onerror = () => reject(new Error('hls.js 脚本加载失败（路由或令牌问题）'))
+        script.onerror = () => reject(new Error('hls.js 脚本加载失败（路由问题或未通过登录校验）'))
         document.head.appendChild(script)
       }).catch((e) => {
         player.hlsLoading = null
@@ -384,9 +389,9 @@ window.__ModuleLoader__.load({
           return
         }
         player.suppressEvents = false
-        if (data.staleToken) {
-          // 重试没有意义 —— 页面里那份令牌就是过期的，唯一出路是刷新页面
-          player.emit({ status: 'stale', error: data.error, retryable: false })
+        if (data.unauthenticated) {
+          // 重试没有意义 —— 这个页面没通过 DSH 的登录校验，只能从主窗口重开
+          player.emit({ status: 'unauthenticated', error: data.error, retryable: false })
           return
         }
         player.emit({ status: 'error', error: data.error || '取流失败', retryable: true })
@@ -645,7 +650,7 @@ window.__ModuleLoader__.load({
         paused: '已暂停',
         reloading: '切换中…',
         offline: '未开播',
-        stale: '需要刷新页面',
+        unauthenticated: '未通过登录校验',
         error: '出错',
       }[ui.status] || ui.status
 
@@ -719,7 +724,7 @@ window.__ModuleLoader__.load({
                 onClick: onRetry,
               }, '重新取流'),
               // 令牌过期时重试没用：页面里那份令牌就是旧的，只能刷新
-              ui.status === 'stale' && h('button', {
+              ui.status === 'unauthenticated' && h('button', {
                 style: { ...S.btn, marginTop: 8 },
                 onClick: () => { window.location.reload() },
               }, '刷新页面'),

@@ -12,19 +12,21 @@ import { apply } from '../index.js'
 
 const ROUNDS = Number(process.argv[2] || 12)
 
+const AUTH = { cookie: 'dsh-auth-test=valid' }
 let resource
 let injectListener
 const ctx = {
   effect(factory) { return factory() },
   on(event, listener) { if (event === 'webserver/index-inject') injectListener = listener; return () => {} },
   webServer: { register(route) { resource = route.resource; return () => {} }, getOrigin: () => 'http://127.0.0.1:65020' },
+  // 鉴权复用 DSH 的 connection；假实现只复刻"放行 or 401"这个契约
+  get: (name) => name === 'connection'
+    ? { requestRejection: (req) => (req.headers.get('cookie') === AUTH.cookie ? undefined : 401) }
+    : undefined,
 }
 await apply(ctx)
-const table = []
-injectListener(table)
-const token = table.find((row) => row.kind === 'global').value.token
-const call = (path) => resource(new Request('http://127.0.0.1:65020' + path))
-const withToken = (path) => path + (path.includes('?') ? '&' : '?') + 't=' + token
+const call = (path) => resource(new Request('http://127.0.0.1:65020' + path, { headers: AUTH }))
+const withToken = (path) => path
 
 let failed = 0
 const seenShapes = { media: 0, master: 0 }
