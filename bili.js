@@ -2,14 +2,19 @@
  * dsh-bili-live · B 站接口层（纯函数 + fetch，不依赖 Cordis）
  *
  * 独立成模块的理由：取流与清单重写是本项目最容易随 B 站风控变化的部分，
- * 单独文件便于直接跑自检、也便于快速修补。
+ * 单独文件便于直接跑自检、也便于快速修补。弹幕协议（WBI / 二进制包）同理。
  *
  * 2026-12-01 实测固定的事实：
  *   - app-room 缺 device_name 直接 -400；
  *   - codec=1 走 app-room 能得到 hevc，codec=2 能得到 av1，但都只有 HLS；
  *   - 未登录时无论哪条通道 current_qn 都是 250，accept_qn 仍列 10000 —— 所以实际画质只认 current_qn；
  *   - HLS 清单里分片是相对地址；分片不带签名也能取到，清单本身不带签名一定 403。
+ *   - 弹幕：getDanmuInfo 必须 WBI 签名 + buvid3（否则 -352）；认证包 op=7、心跳 op=2；
+ *     服务端在 AUTH_REPLY(op=8, code=0) 之后才推业务包；业务包 op=5，ver=3 为 brotli。
  */
+
+import { createHash } from 'node:crypto'
+import { brotliDecompressSync, inflateSync } from 'node:zlib'
 
 /** 桌面 Chrome UA。 */
 export const BROWSER_UA =
@@ -264,4 +269,482 @@ export async function fetchUpstream(targetUrl, channel, range) {
     if (!hostAllowed(finalUrl.hostname)) throw new Error('重定向目标不在白名单内：' + finalUrl.hostname)
   }
   return res
+}
+
+// ───────────────────────────── M2 · 弹幕协议层 ─────────────────────────────
+//
+// 这一层全部是纯函数（除了显式标 `fetch` 的那几个），自检脚本可以直接驱动。
+// 弹幕协议比取流复杂得多：WBI 签名、16 字节二进制包头、两种压缩、心跳时序。
+// 按 M1 的教训，**协议必须先在自检里全绿，再接 UI**（§7.3）。
+
+/**
+ * WBI 的 32 项重排表。B 站前端把它写死在 JS 里，半年不动一次。
+ * 服务端的 img_key/sub_key 会轮换，但重排表不会。
+ */
+export const WBI_MIXIN_TABLE = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+  27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+  37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+  22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+]
+
+/** 从 wbi 图片 URL 里取文件名（去掉目录与扩展名）。 */
+export function wbiKeyFromUrl(url) {
+  const name = String(url || '').split('/').pop() || ''
+  return name.split('.')[0] || ''
+}
+
+/**
+ * 由 imgKey/subKey 算 mixin_key：拼接后按重排表取前 32 位。
+ * @param {string} imgKey
+ * @param {string} subKey
+ */
+export function mixinKey(imgKey, subKey) {
+  const raw = String(imgKey || '') + String(subKey || '')
+  let key = ''
+  for (const index of WBI_MIXIN_TABLE.slice(0, 32)) {
+    const ch = raw[index]
+    if (ch !== undefined) key += ch
+  }
+  return key
+}
+
+/**
+ * WBI 签名。
+ *
+ * 三条容易写错的地方，逐条钉在自检里：
+ *   1. 参数按 **key 升序**排列（不是插入顺序）；
+ *   2. 值里的 `!'()*` 要**过滤掉**，而不是编码；
+ *   3. 参与 MD5 的是 `k=v&k=v` + mixin_key，**`&` 已经被编码换过**，
+ *      且 wts 也参与、也排序。
+ *
+ * @param {Record<string, string|number>} params
+ * @param {string} key mixin_key
+ * @param {number} [wts] 秒级时间戳；测试里传固定值
+ * @returns {{w_rid: string, wts: number, query: string}}
+ */
+export function signWbi(params, key, wts) {
+  const stamp = Number.isFinite(wts) ? Number(wts) : Math.floor(Date.now() / 1000)
+  const all = { ...params, wts: stamp }
+  const sorted = Object.keys(all).sort()
+  const pairs = sorted.map((name) => {
+    const value = String(all[name]).replace(/[!'()*]/g, '')
+    return encodeURIComponent(name) + '=' + encodeURIComponent(value)
+  })
+  const query = pairs.join('&')
+  const w_rid = createHash('md5').update(query + key).digest('hex')
+  return { w_rid, wts: stamp, query }
+}
+
+/** 弹幕用的桌面 UA。token 与 UA 有绑定，取 token 和连 WS 必须同一个 UA。 */
+export const DANMAKU_UA = BROWSER_UA
+
+/**
+ * 拿一对 buvid（`b_3` / `b_4`）。
+ *
+ * 无 buvid3 时 `getDanmuInfo` 与心跳都会被风控；实测 `finger/spi` 无需登录即可取。
+ * @returns {Promise<{buvid3: string, buvid4: string}>}
+ */
+export async function fetchBuvid() {
+  const res = await fetch('https://api.bilibili.com/x/frontend/finger/spi', {
+    headers: { 'User-Agent': DANMAKU_UA },
+    signal: AbortSignal.timeout(12000),
+  })
+  const body = await res.json()
+  if (body.code !== 0 || !body.data) throw new Error('取 buvid 失败：code=' + body.code)
+  return { buvid3: String(body.data.b_3 || ''), buvid4: String(body.data.b_4 || '') }
+}
+
+/**
+ * 取 WBI 的两个 key。
+ *
+ * `nav` 未登录时返回 `code=-101`，但 **`data.wbi_img` 照样有值** ——
+ * 这正是最容易被"code 不等于 0 就抛错"写死的地方：未登录也要能签名。
+ * @returns {Promise<{imgKey: string, subKey: string}>}
+ */
+export async function fetchWbiKeys(cookie) {
+  const res = await fetch('https://api.bilibili.com/x/web-interface/nav', {
+    headers: {
+      'User-Agent': DANMAKU_UA,
+      Referer: 'https://live.bilibili.com/',
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    signal: AbortSignal.timeout(12000),
+  })
+  const body = await res.json()
+  const wbi = body && body.data && body.data.wbi_img
+  if (!wbi || !wbi.img_url || !wbi.sub_url) {
+    throw new Error('取 WBI key 失败：' + (body.message || 'code=' + body.code))
+  }
+  return { imgKey: wbiKeyFromUrl(wbi.img_url), subKey: wbiKeyFromUrl(wbi.sub_url) }
+}
+
+/**
+ * `getDanmuInfo`：拿弹幕网关地址与 token。
+ *
+ * **必须 WBI 签名**，否则 -352。未登录也会给 token（只是 uid 字段是 0），
+ * 所以未登录也能收弹幕，只是互动信息被脱敏（昵称 `*`）。
+ *
+ * @param {string} roomId 真实房间号
+ * @param {{imgKey?: string, subKey?: string, cookie?: string, buvid3?: string}} opts
+ * @returns {Promise<{token: string, hosts: {host: string, wssPort: number, wsPort: number, port: number}[]}>}
+ */
+export async function fetchDanmuInfo(roomId, opts = {}) {
+  let { imgKey, subKey } = opts
+  if (!imgKey || !subKey) {
+    const keys = await fetchWbiKeys(opts.cookie)
+    imgKey = keys.imgKey
+    subKey = keys.subKey
+  }
+  const signed = signWbi({ id: String(roomId), type: '0' }, mixinKey(imgKey, subKey))
+  const headers = {
+    'User-Agent': DANMAKU_UA,
+    Referer: 'https://live.bilibili.com/' + roomId,
+  }
+  const cookies = []
+  if (opts.cookie) cookies.push(opts.cookie)
+  if (opts.buvid3) cookies.push('buvid3=' + opts.buvid3)
+  if (cookies.length) headers.Cookie = cookies.join('; ')
+
+  const res = await fetch(
+    'https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?' +
+      signed.query + '&w_rid=' + signed.w_rid,
+    { headers, signal: AbortSignal.timeout(12000) },
+  )
+  const body = await res.json()
+  if (body.code !== 0) {
+    throw new Error('getDanmuInfo 失败：code=' + body.code + ' ' + (body.message || ''))
+  }
+  const list = (body.data && body.data.host_list) || []
+  const hosts = list.map((row) => ({
+    host: String(row.host),
+    wssPort: Number(row.wss_port) || 443,
+    port: Number(row.port) || 2243,
+    wsPort: Number(row.ws_port) || 2244,
+  }))
+  if (hosts.length === 0) {
+    // 兜底：接口偶发返回空列表时用官方广播域名，不至于整个弹幕不可用
+    hosts.push({ host: 'broadcastlv.chat.bilibili.com', wssPort: 443, port: 2243, wsPort: 2244 })
+  }
+  return { token: String((body.data && body.data.token) || ''), hosts }
+}
+
+// ── 二进制封包 ──
+
+/** 包操作码（`go-common/.../broadcast/model/operation.go`）。 */
+export const OP = {
+  HANDSHAKE: 0,
+  HANDSHAKE_REPLY: 1,
+  HEARTBEAT: 2,
+  HEARTBEAT_REPLY: 3,
+  SEND_MSG: 4,
+  SEND_MSG_REPLY: 5,
+  DISCONNECT_REPLY: 6,
+  AUTH: 7,
+  AUTH_REPLY: 8,
+}
+
+/** 包体压缩协议版本。 */
+export const PROTOVER = { NORMAL: 0, HEARTBEAT: 1, DEFLATE: 2, BROTLI: 3 }
+
+/** 包头固定 16 字节：总长(u32) / 头长(u16) / 版本(u16) / 操作码(u32) / 序列号(u32)。 */
+export const HEADER_SIZE = 16
+
+/**
+ * 组一个客户端包。
+ *
+ * 客户端发出的包一律 `ver=1`（普通 JSON），`seq=1`。
+ * 注意「总长」包含头自身，写错会长短差 16 字节，服务端静默不认。
+ *
+ * @param {object|string|Uint8Array} payload
+ * @param {number} operation
+ * @returns {Buffer}
+ */
+export function encodePacket(payload, operation) {
+  const body = payload instanceof Uint8Array
+    ? Buffer.from(payload)
+    : Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload ?? {}), 'utf8')
+  const header = Buffer.alloc(HEADER_SIZE)
+  header.writeUInt32BE(HEADER_SIZE + body.length, 0)
+  header.writeUInt16BE(HEADER_SIZE, 4)
+  header.writeUInt16BE(1, 6)
+  header.writeUInt32BE(operation >>> 0, 8)
+  header.writeUInt32BE(1, 12)
+  return Buffer.concat([header, body])
+}
+
+/** 认证包（op=7）：protover 3 = 服务端用 brotli 压缩业务包。 */
+export function encodeAuth({ roomId, token, uid = 0, buvid3 = '' }) {
+  const payload = {
+    uid: Number(uid) || 0,
+    roomid: Number(roomId),
+    protover: PROTOVER.BROTLI,
+    platform: 'web',
+    type: 2,
+  }
+  if (buvid3) payload.buvid = buvid3
+  if (token) payload.key = token
+  return encodePacket(payload, OP.AUTH)
+}
+
+/** 心跳包（op=2）：30s 一次，60s 不发会被踢。 */
+export function encodeHeartbeat() {
+  return encodePacket({}, OP.HEARTBEAT)
+}
+
+/**
+ * 拆包 + 解压 + 递归。
+ *
+ * 一次 WebSocket 消息里可能有多层：
+ *   - 顶层是若干完整包首尾相接（`op=5`），要按 `pack_len` 逐段切；
+ *   - `ver=2/3` 的包体解压后**又是完整的包序列**，要递归；
+ *   - `ver=0` 的包体才是 JSON；
+ *   - `op=3`（心跳回复）的包体前 4 字节是 u32 人气值。
+ *
+ * 任何一段坏掉都只丢那一段，不能让整条连接崩掉 —— 直播场景里
+ * 半截包是常态（TCP 断开时尤其）。
+ *
+ * @param {Uint8Array} buffer
+ * @param {{depth?: number, onWarn?: (msg: string) => void}} [options]
+ * @returns {{messages: object[], auth: {code: number}|null, popularity: number|null, packets: number, warnings: string[]}}
+ */
+export function decodePackets(buffer, options = {}) {
+  const depth = options.depth || 0
+  const onWarn = options.onWarn || (() => {})
+  const result = { messages: [], auth: null, popularity: null, packets: 0, warnings: [] }
+  const warn = (msg) => {
+    result.warnings.push(msg)
+    onWarn(msg)
+  }
+  // 递归深度上限：正常最多 2 层（外层压缩包 → 内层业务包）。
+  // 设上限是为了防止恶意/损坏的包把栈打穿。
+  if (depth > 4) {
+    warn('拆包递归过深，已停止（depth=' + depth + '）')
+    return result
+  }
+  const buf = Buffer.from(buffer.buffer ?? buffer, buffer.byteOffset || 0, buffer.byteLength)
+  let offset = 0
+  while (offset + HEADER_SIZE <= buf.length) {
+    const packLen = buf.readUInt32BE(offset)
+    const headerLen = buf.readUInt16BE(offset + 4)
+    const version = buf.readUInt16BE(offset + 6)
+    const operation = buf.readUInt32BE(offset + 8)
+
+    // 长度自洽性检查：头长至少 16、不超出已有字节、总长不短于头长
+    if (headerLen < HEADER_SIZE || packLen < headerLen || offset + packLen > buf.length) {
+      warn('包头长度不自洽（packLen=' + packLen + ' headerLen=' + headerLen +
+        ' offset=' + offset + ' total=' + buf.length + '），丢弃剩余字节')
+      break
+    }
+    const body = buf.subarray(offset + headerLen, offset + packLen)
+    result.packets += 1
+    offset += packLen
+
+    if (operation === OP.SEND_MSG_REPLY) {
+      if (version === PROTOVER.BROTLI || version === PROTOVER.DEFLATE) {
+        let inflated
+        try {
+          inflated = version === PROTOVER.BROTLI ? brotliDecompressSync(body) : inflateSync(body)
+        } catch (e) {
+          warn('解压失败（ver=' + version + '）：' + String((e && e.message) || e))
+          continue
+        }
+        const inner = decodePackets(inflated, { depth: depth + 1, onWarn: warn })
+        result.messages.push(...inner.messages)
+        result.packets += inner.packets
+        if (inner.popularity !== null) result.popularity = inner.popularity
+        continue
+      }
+      if (version === PROTOVER.NORMAL) {
+        if (body.length === 0) continue
+        try {
+          const parsed = JSON.parse(body.toString('utf8'))
+          if (parsed && typeof parsed === 'object') result.messages.push(parsed)
+        } catch {
+          warn('业务包不是 JSON，已丢弃')
+        }
+      }
+      continue
+    }
+
+    if (operation === OP.AUTH_REPLY) {
+      try {
+        result.auth = JSON.parse(body.toString('utf8'))
+      } catch {
+        result.auth = { code: -1 }
+      }
+      continue
+    }
+
+    if (operation === OP.HEARTBEAT_REPLY) {
+      // 前 4 字节是人气值；后面可能还跟着我们发的心跳包回显，忽略
+      if (body.length >= 4) result.popularity = body.readUInt32BE(0)
+      continue
+    }
+
+    // 其余操作码（含 HANDSHAKE_REPLY 等）对前端无意义，静默丢弃
+  }
+  return result
+}
+
+/**
+ * 白名单：只处理这几类消息，其余静默丢弃。
+ *
+ * **不做 protobuf**（§2.5）。`INTERACT_WORD_V2` / `ONLINE_RANK_V3` 的
+ * `data.pb` 是装饰性内容，成熟项目刻意不实现；手写 protobuf 是反复翻车处。
+ */
+export const CMD_ALLOWLIST = [
+  'DANMU_MSG',
+  'SEND_GIFT',
+  'COMBO_SEND',
+  'SUPER_CHAT_MESSAGE',
+  'SUPER_CHAT_MESSAGE_DELETE',
+  'GUARD_BUY',
+  'USER_TOAST_MSG',
+  'WATCHED_CHANGE',
+  'ROOM_REAL_TIME_MESSAGE_UPDATE',
+  'LIVE',
+  'PREPARING',
+]
+
+/**
+ * 把一条原始业务消息归一化成前端可直接渲染的弹幕事件。
+ *
+ * 归一到 Host 侧的理由：Client 不该知道 `info[0][3]` 这种下标约定
+ * （它是 B 站 2019 年那次改版留下的嵌套数组），也不该知道 CMD 白名单。
+ *
+ * @param {object} raw WebSocket 业务包 JSON
+ * @returns {object|null} null 表示按白名单丢弃
+ */
+export function normalizeDanmaku(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  // 2019-05-29 起 cmd 可能带后缀，如 `DANMU_MSG:4:0:2:2:2:0`
+  const cmd = String(raw.cmd || '').split(':')[0]
+  const data = raw.data || {}
+
+  if (cmd === 'DANMU_MSG') {
+    const info = raw.info || []
+    const meta = info[0] || []
+    const user = info[2] || []
+    const medal = info[3] || []
+    // 未登录时昵称会被脱敏成 `*`，uid 为 0 —— 这里如实保留，不要假装有身份
+    return {
+      kind: 'danmaku',
+      id: String(meta[5] ?? '') + '-' + String(info[1] ?? '').length,
+      text: String(info[1] ?? ''),
+      color: Number(meta[3]) >>> 0,
+      mode: Number(meta[1]) || 0,     // 1/2/3 = 滚动，4 = 底部，5 = 顶部
+      size: Number(meta[2]) || 25,
+      ts: Number(meta[4]) || 0,
+      uid: Number(user[0]) || 0,
+      uname: String(user[1] ?? ''),
+      admin: Boolean(user[2]),
+      guardLevel: Number(info[7]) || 0,   // 0 无，1 总督，2 提督，3 舰长
+      medalName: String(medal[1] ?? ''),
+      medalLevel: Number(medal[0]) || 0,
+      userLevel: Number((info[4] || [])[0]) || 0,
+    }
+  }
+
+  if (cmd === 'SEND_GIFT') {
+    return {
+      kind: 'gift',
+      uid: Number(data.uid) || 0,
+      uname: String(data.uname ?? ''),
+      giftName: String(data.giftName ?? ''),
+      num: Number(data.num) || 1,
+      price: Number(data.price) || 0,
+      coinType: String(data.coin_type ?? ''),
+      totalCoin: Number(data.total_coin) || 0,
+      guardLevel: Number(data.guard_level) || 0,
+      ts: Number(data.timestamp) || 0,
+    }
+  }
+
+  if (cmd === 'COMBO_SEND') {
+    return {
+      kind: 'combo',
+      uid: Number(data.uid) || 0,
+      uname: String(data.uname ?? ''),
+      giftName: String(data.gift_name ?? data.giftName ?? ''),
+      num: Number(data.combo_num || data.total_num) || 1,
+      ts: Date.now(),
+    }
+  }
+
+  if (cmd === 'SUPER_CHAT_MESSAGE') {
+    return {
+      kind: 'superchat',
+      id: String(data.id ?? ''),
+      uid: Number(data.uid) || 0,
+      uname: String((data.user_info && data.user_info.uname) ?? ''),
+      text: String(data.message ?? ''),
+      price: Number(data.price) || 0,
+      guardLevel: Number((data.user_info && data.user_info.guard_level)) || 0,
+      bgColor: String(data.background_color ?? ''),
+      bgBottomColor: String(data.background_bottom_color ?? ''),
+      endTime: Number(data.end_time) || 0,
+      ts: Number(data.start_time) || Date.now(),
+    }
+  }
+
+  if (cmd === 'SUPER_CHAT_MESSAGE_DELETE') {
+    return { kind: 'superchat-delete', ids: (data.ids || []).map(String) }
+  }
+
+  if (cmd === 'GUARD_BUY') {
+    return {
+      kind: 'guard',
+      uid: Number(data.uid) || 0,
+      uname: String(data.username ?? ''),
+      guardLevel: Number(data.guard_level) || 0,   // 1 总督 2 提督 3 舰长
+      num: Number(data.num) || 1,
+      giftName: String(data.gift_name ?? ''),
+      price: Number(data.price) || 0,
+      ts: Date.now(),
+    }
+  }
+
+  if (cmd === 'USER_TOAST_MSG') {
+    return {
+      kind: 'guard',
+      uid: Number(data.uid) || 0,
+      uname: String(data.username ?? ''),
+      guardLevel: Number(data.guard_level) || 0,
+      num: Number(data.num) || 1,
+      giftName: String(data.role_name ?? ''),
+      price: Number(data.price) || 0,
+      ts: Date.now(),
+    }
+  }
+
+  if (cmd === 'WATCHED_CHANGE') {
+    return { kind: 'watched', text: String(data.text_large ?? ''), num: Number(data.num) || 0 }
+  }
+
+  if (cmd === 'ROOM_REAL_TIME_MESSAGE_UPDATE') {
+    return { kind: 'fans', fans: Number(data.fans) || 0, fansClub: Number(data.fans_club) || 0 }
+  }
+
+  if (cmd === 'LIVE') {
+    return { kind: 'live' }
+  }
+
+  if (cmd === 'PREPARING') {
+    return { kind: 'preparing' }
+  }
+
+  return null
+}
+
+/**
+ * 重连退避（§5.2）：`min(5 * 2^(attempt-1), 60)`。
+ * 直播真结束时不指数退避 —— 那没意义，5 秒一次探着就行。
+ * @param {number} attempt 从 1 开始
+ * @param {boolean} [ended] 上游明确说直播结束了
+ */
+export function reconnectDelay(attempt, ended) {
+  const n = Math.max(1, Math.floor(attempt || 1))
+  if (ended) return Math.min(n, 5)
+  return Math.min(5 * Math.pow(2, n - 1), 60)
 }
