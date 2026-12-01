@@ -25,6 +25,7 @@ import {
   resolveStream,
   rewriteManifest,
 } from './bili.js'
+import { DanmakuHub } from './danmaku.js'
 
 export const name = 'dsh-bili-live'
 
@@ -69,6 +70,17 @@ function badRoom(roomId) {
 }
 
 export async function apply(ctx) {
+  /**
+   * 弹幕中枢：一个进程一个，把每个房间的上游连接收敛成一条，
+   * 再按前端订阅者广播。插件卸载时 `dispose()` 会断开所有上游连接 ——
+   * 弹幕是永不结束的连接，卸载后还挂着就是资源泄漏。
+   */
+  const hub = new DanmakuHub({
+    WebSocketImpl: globalThis.WebSocket,
+    warn: (msg) => console.warn('[dsh-bili-live] ' + msg),
+  })
+  ctx.effect(() => () => hub.dispose())
+
   /**
    * 令牌：**不再自己生成**。
    *
@@ -261,10 +273,100 @@ export async function apply(ctx) {
           }
         }
 
+        // ── 弹幕：SSE 推送 ──
+        //
+        // 为什么是 SSE 而不是方案 §3.1 原写的自建 WebSocket：
+        //   1. `webServer.register` 返回的 Response 本来就被逐块写出（flushHeaders +
+        //      getReader 循环），流式是宿主原生能力，不需要自己写握手和帧解析；
+        //   2. 自建 WS 服务端要么手写 RFC6455（几百行易错代码），要么依赖 `ws` 包，
+        //      而插件包无法可靠解析到 app.asar 里那一份；
+        //   3. 最关键的：SSE 与普通路由**共用同一套鉴权**（上面那段 requestRejection），
+        //      不必为 upgrade 请求单独再造一套 —— §1.11 的三次错误全出在"自己造"。
+        // 上游那一段仍然是真 WebSocket（B 站要求），Node 24 / Electron 44 自带。
+        if (route === '/danmaku') {
+          const roomId = (url.searchParams.get('roomId') || '').trim()
+          if (badRoom(roomId)) return json({ ok: false, error: '房间号必须是数字' }, 400)
+          return streamDanmaku(hub, roomId, request)
+        }
+
+        // ── 弹幕连接诊断（不给弹幕内容，只给状态，便于排查）──
+        if (route === '/danmaku/status') {
+          return json({ ok: true, channels: hub.stats() })
+        }
+
         return json({ ok: false, error: 'unknown route: ' + route }, 404)
       },
     }),
   )
+}
+
+/**
+ * 把弹幕中枢的事件流包装成 `text/event-stream`。
+ *
+ * 三条容易漏的细节：
+ *   1. **必须立刻发一次注释行**。浏览器要等到第一个字节才认为连接建立，
+ *      而某房间可能十几秒都没人说话 —— 不发的话 `EventSource.onopen` 迟迟不触发，
+ *      界面会一直显示"连接中"。
+ *   2. **客户端断开时必须退订**。`request.signal` 在连接关闭时 abort，
+ *      不退订的话，用户关掉面板后上游连接还在跑。
+ *   3. 出错时发 `event: error` 而不是把流切断 —— 让前端能显示原因并自行决定重连。
+ */
+function streamDanmaku(hub, roomId, request) {
+  const encoder = new TextEncoder()
+  let subscription = null
+  let heartbeat = null
+
+  const stream = new ReadableStream({
+    start(controller) {
+      let closed = false
+      const write = (chunk) => {
+        if (closed) return
+        try {
+          controller.enqueue(encoder.encode(chunk))
+        } catch {
+          // 连接已断，交给 cancel() 收尾
+          closed = true
+        }
+      }
+      const send = (event, data) => {
+        write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n')
+      }
+
+      // ★ 先把头刷出去，EventSource 才会立刻进入 open 状态
+      write(': connected\n\n')
+
+      subscription = hub.subscribe(roomId, send)
+
+      // SSE 注释心跳：防止中间的代理/浏览器把长时间静默的连接掐掉
+      heartbeat = setInterval(() => write(': ping\n\n'), 20000)
+      if (typeof heartbeat.unref === 'function') heartbeat.unref()
+
+      const cleanup = () => {
+        if (closed) return
+        closed = true
+        if (heartbeat) { clearInterval(heartbeat); heartbeat = null }
+        if (subscription) { subscription.close(); subscription = null }
+        try { controller.close() } catch { /* 已经关了 */ }
+      }
+
+      request.signal.addEventListener('abort', cleanup, { once: true })
+      this._cleanup = cleanup
+    },
+    cancel() {
+      if (heartbeat) { clearInterval(heartbeat); heartbeat = null }
+      if (subscription) { subscription.close(); subscription = null }
+    },
+  })
+
+  return new Response(stream, {
+    headers: {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store, no-transform',
+      // nginx 之类的反向代理会缓冲 SSE，关掉它
+      'x-accel-buffering': 'no',
+      connection: 'keep-alive',
+    },
+  })
 }
 
 function decodeTarget(raw) {

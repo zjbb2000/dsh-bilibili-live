@@ -228,6 +228,43 @@ console.log('SSRF 白名单')
   check('非法 u 被拒 400', garbage.status === 400, String(garbage.status))
 }
 
+console.log('弹幕 SSE 路由')
+{
+  // 未登录必须拒绝：弹幕流同样不能变成开放端口
+  const denied = await call('/bili-live-api/danmaku?roomId=6', {})
+  check('未登录时弹幕流被拒', denied.status === 401, String(denied.status))
+  await denied.arrayBuffer()
+
+  const badRoomId = await callJson('/bili-live-api/danmaku?roomId=abc')
+  check('弹幕房间号非法 400', badRoomId.status === 400, String(badRoomId.status))
+
+  const status = await callJson('/bili-live-api/danmaku/status')
+  check('诊断路由只回状态不给弹幕内容', status.status === 200 && Array.isArray(status.body.channels))
+
+  // 已登录：开一条流，看头与首字节
+  //
+  // 这里不连 B 站，只是确认路由形状对（真连接靠 selfcheck-hub.mjs 与人工验收）。
+  // 中控的上游连接是懒启动的，读第一块就会把上游拉起来 ——
+  // 所以只读第一块就取消，避免自检把真实 WS 连上。
+  const res = await call('/bili-live-api/danmaku?roomId=6')
+  check('已登录 → 200', res.status === 200, String(res.status))
+  check('content-type 是 event-stream',
+    (res.headers.get('content-type') || '').includes('text/event-stream'),
+    res.headers.get('content-type'))
+  check('关了代理缓冲', res.headers.get('x-accel-buffering') === 'no')
+  check('不缓存', (res.headers.get('cache-control') || '').includes('no-store'), res.headers.get('cache-control'))
+
+  const reader = res.body.getReader()
+  const first = await reader.read()
+  const head = first.value ? Buffer.from(first.value).toString('utf8') : ''
+  // ★ 第一块必须是注释行：不给首字节的话，EventSource 的 onopen 迟迟不触发，
+  //   界面会一直显示"连接中"（房间可能十几秒都没人说话）
+  check('第一块立刻下发（不是空等首个事件）',
+    head.includes(': connected') || head.includes('event:'), JSON.stringify(head.slice(0, 80)))
+  await reader.cancel()
+  check('取消后不抛错', true)
+}
+
 for (const dispose of disposers) {
   try { dispose() } catch { /* 忽略清理异常 */ }
 }
