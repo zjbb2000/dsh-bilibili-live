@@ -1,6 +1,6 @@
 {
   "name": "dsh-bili-live",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "B站直播面板：右侧停靠、可浮动、可拖动缩放，支持实时弹幕。",
@@ -14,6 +14,7 @@
   "files": [
     "index.js",
     "bili.js",
+    "danmaku.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
