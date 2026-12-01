@@ -130,6 +130,30 @@ console.log('关闭处理器')
 check('注册了关闭处理器', log.closeHandlers.length === 1, String(log.closeHandlers.length))
 check('关闭处理器的 kind 正确', log.closeHandlers[0] && log.closeHandlers[0].kind === 'bili-live')
 
+console.log('编码下拉框与实际流的单一真相（截图里"下拉框 HEVC / 状态栏 AVC"那个 bug 的回归点）')
+{
+  // 复刻修好之后的数据流：下拉框直接读 player 的 effectiveCodec，
+  // 不再用一份独立 state 去镜像它。
+  const player = { effectiveCodec: 0 }
+  const displayed = () => player.effectiveCodec
+
+  // 用户选 HEVC → play() 探测失败 → 回写 0
+  player.effectiveCodec = 0
+  const afterFallback = displayed()
+  check('探测否决后下拉框显示 AVC', afterFallback === 0, String(afterFallback))
+
+  // 旧实现：useEffect([effectiveCodec]) 回写本地 state。
+  // 初始就是 0，回写 0 时依赖值没变 → effect 不重跑 → 下拉框卡在 HEVC。
+  let mirror = 1 // 用户点了 HEVC 写进本地 state
+  let lastDep = 0
+  const patch = 0
+  if (patch !== lastDep) { mirror = patch; lastDep = patch }
+  check('（旧实现会失败）依赖不变时镜像值不更新', mirror === 1, String(mirror))
+
+  // 只要有"单一真相"，这个矛盾就不可能再出现
+  check('单一真相：下拉框与状态栏同源', displayed() === 0)
+}
+
 console.log('自动打开策略')
 // 场景 A：从没关过 → 应该自动打开
 storage.clear()

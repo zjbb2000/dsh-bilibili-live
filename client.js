@@ -183,6 +183,13 @@ window.__ModuleLoader__.load({
       qn: 10000,
       codec: 0,            // 0=AVC 1=HEVC
       hevcBlocked: false,  // 单向降级：一旦 HEVC 解码失败，本会话不再试
+      /**
+       * HEVC 能力探测结果，按会话缓存。
+       * 探测要真的 `addSourceBuffer` 一次（`isTypeSupported` 会谎报），
+       * 最长可等 2.4 秒 —— 每次切台都测一遍是不可接受的延迟。
+       * `undefined` = 还没测过。
+       */
+      hevcSupported: undefined,
       gen: 0,              // 解析器代次：迟到的取流结果直接丢弃
       /** 取流期间压住 <video> 的事件，避免旧流把状态翻回 playing */
       suppressEvents: false,
@@ -356,11 +363,15 @@ window.__ModuleLoader__.load({
         if (player.hevcBlocked) {
           wantCodec = 0
           player.addNote('本会话 HEVC 解码失败过，已固定使用 AVC')
-        } else if (!(await probeHevc())) {
-          wantCodec = 0
-          player.addNote('本机 MSE 不支持 HEVC，已自动使用 AVC')
         } else {
-          player.addNote('HEVC 已启用')
+          // 探测结果按会话缓存：真的 addSourceBuffer 一次最长要等 2.4 秒
+          if (player.hevcSupported === undefined) player.hevcSupported = await probeHevc()
+          if (!player.hevcSupported) {
+            wantCodec = 0
+            player.addNote('本机 MSE 不支持 HEVC，已自动使用 AVC')
+          } else {
+            player.addNote('HEVC 已启用')
+          }
         }
       }
       if (gen !== player.gen) return
@@ -415,6 +426,8 @@ window.__ModuleLoader__.load({
         status: 'loading', stream,
         effectiveCodec: wantCodec,
         hevcBlocked: player.hevcBlocked,
+        // false 表示这台机器压根不支持，下拉框据此把选项显示成"本机不支持"
+        hevcSupported: player.hevcSupported,
         error: null, retryable: false,
       })
 
@@ -437,6 +450,14 @@ window.__ModuleLoader__.load({
           const hls = new Hls({
             liveSyncDurationCount: 3,
             maxBufferLength: 12,
+            /**
+             * 直播流伪装成 VOD 的问题：
+             * B 站清单是滑动窗口（没有 EXT-X-ENDLIST），hls.js 默认会按当前窗口
+             * 算出有限时长，原生控制条就显示成 `0:03 / 0:11` —— 看着像一段 11 秒的
+             * 视频，还能拖进度条。打开这个选项把 mediaSource.duration 设成 Infinity，
+             * 原生控制条就会显示 LIVE 并禁用拖动，才是直播该有的样子。
+             */
+            liveDurationInfinity: true,
             manifestLoadingTimeOut: 12000,
             levelLoadingTimeOut: 12000,
             fragLoadingTimeOut: 20000,
@@ -513,6 +534,8 @@ window.__ModuleLoader__.load({
     const INITIAL_UI = {
       status: 'idle', stream: null, room: null, error: null, note: null,
       retryable: false, hevcBlocked: false, effectiveCodec: 0,
+      // undefined = 还没探测过
+      hevcSupported: undefined,
     }
 
     /**
@@ -540,14 +563,30 @@ window.__ModuleLoader__.load({
       const [roomInput, setRoomInput] = React.useState(String(initialRoom))
       const [inputError, setInputError] = React.useState('')
       const [qn, setQn] = React.useState(10000)
-      const [codec, setCodec] = React.useState(0)
 
       React.useEffect(() => player.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [])
 
-      // 实际生效的编码回写到下拉框：HEVC 被否决时用户立刻看到变成了 AVC
-      React.useEffect(() => {
-        if (typeof ui.effectiveCodec === 'number') setCodec(ui.effectiveCodec)
-      }, [ui.effectiveCodec])
+      /**
+       * 「编码」下拉框显示的是**实际生效的编码**，不是用户点过的那个。
+       *
+       * 这里刻意不再用一份独立的 `codec` state 去镜像它 ——
+       * 之前那版是 `useEffect([ui.effectiveCodec])` 把值回写到本地 state，
+       * 但 `effectiveCodec` 的初始值就是 0（AVC），
+       * 用户选 HEVC → 探测失败想回写 0 → **依赖值没变，effect 不重跑** →
+       * 下拉框一直显示 HEVC，而底部状态栏显示 avc。截图里那个自相矛盾就是它。
+       *
+       * 现在只有一个真相来源：`ui.effectiveCodec`（来自 player）。
+       * 用户点了 HEVC 之后到 `play()` 回写之前，下拉框短暂显示 HEVC 是对的 ——
+       * 那正是"正在尝试"的状态；一旦探测结论出来就会被纠正。
+       */
+      const codec = typeof ui.effectiveCodec === 'number' ? ui.effectiveCodec : 0
+
+      /**
+       * HEVC 选项是否可以选。
+       * `ui.hevcSupported === false` 是"这台机器确实不支持"的结论，
+       * 一旦得到，就不该再让人点一个注定的失败 —— 选项置灰并写明原因。
+       */
+      const hevcOff = ui.hevcBlocked || ui.hevcSupported === false
 
       // video 元素挂到单例上；body 卸载时才销毁播放器
       React.useEffect(() => {
@@ -621,14 +660,23 @@ window.__ModuleLoader__.load({
 
       function onCodec(value) {
         const next = Number(value)
-        if (next === 1 && ui.hevcBlocked) {
-          // 本会话 HEVC 已确认失败，直接拒绝并说明，不发起一次注定失败的取流
+        if (next === 1 && hevcOff) {
+          // 已知不可用（本机不支持 / 本会话失败），直接说明，不发起注定失败的取流
           setInputError('')
-          player.addNote('本会话 HEVC 解码失败过，请换一台设备或重开面板再试')
+          player.addNote(ui.hevcBlocked
+            ? '本会话 HEVC 解码失败过，请换一台设备或重开面板再试'
+            : '本机 MSE 不支持 HEVC，只能使用 AVC')
           return
         }
-        setCodec(next)
-        if (player.roomId) void play(player.roomId, qn, next)
+        if (next === codec) return
+        if (player.roomId) {
+          // 有在播的流：play() 会把实际生效的编码回写进 ui.effectiveCodec
+          void play(player.roomId, qn, next)
+          return
+        }
+        // 还没起播：直接记到单例上，下拉框立刻反映用户的选择
+        player.codec = next
+        player.emit({ effectiveCodec: next, note: null })
       }
 
       /** 重试必须用输入框里那个（已校验的）房间号，而不是可能过时的 player.roomId */
@@ -696,8 +744,11 @@ window.__ModuleLoader__.load({
             onChange: (e) => onCodec(e.target.value),
           },
             h('option', { value: '0' }, 'AVC（全平台）'),
-            h('option', { value: '1', disabled: ui.hevcBlocked },
-              ui.hevcBlocked ? 'HEVC（本会话已失败）' : 'HEVC（探测后可用）')),
+            h('option', { value: '1', disabled: hevcOff },
+              // 探测结论出来后就不再写"探测后可用"了 —— 那会让人以为选了就能用
+              hevcOff
+                ? (ui.hevcBlocked ? 'HEVC（本会话已失败）' : 'HEVC（本机不支持）')
+                : 'HEVC（探测后可用）')),
         ),
 
         // 标题：让人确认自己看的是哪个房间
