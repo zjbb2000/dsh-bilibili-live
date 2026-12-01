@@ -724,29 +724,54 @@ window.__ModuleLoader__.load({
       return h('span', null, 'B站直播')
     }
 
-    /** 只在首次安装时自动打开一次；用户关掉之后不再抢右列空间。 */
-    const OPENED_KEY = 'dsh-bili-live.opened'
+    /**
+     * 自动打开的策略：**用户没主动关过就打开。**
+     *
+     * 早期版本用的是「开过一次就不再开」，结果是用户一旦关掉 tab，
+     * 之后无论怎么刷新都再也回不来 —— 面板彻底消失。这里的标记只在
+     * 用户**主动关闭**时置位（靠 sidebarRight.registerCloseHandler），
+     * 靠 guide 卡片或自动打开重新出现时清除。
+     */
+    const CLOSED_KEY = 'dsh-bili-live.closed-by-user'
 
-    function alreadyOpened() {
+    function store() {
       try {
-        return window.localStorage.getItem(OPENED_KEY) === '1'
+        return window.localStorage
       } catch {
-        return false
+        return null
       }
     }
 
-    function markOpened() {
-      try {
-        window.localStorage.setItem(OPENED_KEY, '1')
-      } catch {
-        // 隐私模式下写不了就算了，下次仍会尝试打开
-      }
+    function closedByUser() {
+      const s = store()
+      return s !== null && s.getItem(CLOSED_KEY) === '1'
+    }
+
+    function markClosed() {
+      const s = store()
+      if (s !== null) s.setItem(CLOSED_KEY, '1')
+    }
+
+    function markReopened() {
+      const s = store()
+      if (s !== null) s.removeItem(CLOSED_KEY)
+    }
+
+    /** 该会话里是否已经有本插件的 tab（含浮窗、其它 pane）。 */
+    function hasOpenTab(right) {
+      const source = right && right.openTabs
+      if (!source || typeof source.getSnapshot !== 'function') return false
+      return source.getSnapshot().some((row) => row.kind === KIND)
     }
 
     return {
       inject: ['slots'],
       apply(ctx) {
         // ── 1. 注册 tab 类型 ──
+        //
+        // guide 条目是关键：没有它，用户关掉 tab 之后在 UI 里**没有任何入口**
+        // 能把它叫回来（guide 页只列出注册了 guide 的类型）。
+        // 宿主的 browser / files / terminal / plan 都注册了。
         const tabs = ctx.get('sidebarRightTabs')
         if (tabs) {
           ctx.effect(() => tabs.register({
@@ -755,6 +780,12 @@ window.__ModuleLoader__.load({
             priority: 'extension',
             keepMounted: true,
             title: () => 'B站直播',
+            guide: [{
+              id: 'open',
+              order: 40,
+              title: () => 'B站直播',
+              description: () => '打开 B 站直播间面板',
+            }],
           }))
         } else {
           console.warn('[dsh-bili-live] sidebarRightTabs 不可达，跳过 tab 注册')
@@ -767,15 +798,25 @@ window.__ModuleLoader__.load({
         ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () =>
           ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: TAB_ID }, TitleChip)))
 
-        // ── 3. 首次自动停靠打开（等 seats 就绪）──
+        // ── 3. 记住"用户主动关掉了"，避免之后每次加载又抢回来 ──
         ctx.effect(() => {
-          if (alreadyOpened()) return () => {}
+          const right = ctx.get('sidebarRight')
+          if (!right || typeof right.registerCloseHandler !== 'function') return () => {}
+          return right.registerCloseHandler(KIND, () => { markClosed() })
+        })
+
+        // ── 4. 需要时自动停靠打开（等 seats 就绪）──
+        ctx.effect(() => {
           const timer = setTimeout(() => {
             const right = ctx.get('sidebarRight')
             if (!right) return
+            // 已经开着（布局恢复出来的）就别再开一次
+            if (hasOpenTab(right)) return
+            // 用户主动关过的话，尊重它 —— 但 guide 卡片随时能叫回来
+            if (closedByUser()) return
             try {
               right.openTab(KIND)
-              markOpened()
+              markReopened()
             } catch (e) {
               console.warn('[dsh-bili-live] openTab 失败：' + (e && e.message))
             }
