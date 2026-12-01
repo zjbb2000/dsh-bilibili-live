@@ -233,6 +233,13 @@ console.log('弹幕层：关掉的语义必须是「彻底关掉」')
   check('emit 的键名是 danmakuEnabled（与 INITIAL_UI 一致）',
     /emit\(\{ danmakuEnabled: danmaku\.enabled \}\)/.test(text))
   check('没有发一个叫 enabled 的野键', !/emit\(\{ enabled:/.test(text))
+
+  // 按钮必须读 React state：直接读单例时，渲染不归 React 触发，
+  // 一旦 emit 键名对不上就会停在旧值（这个 bug 真发生过一次）
+  check('开关按钮读 ui.danmakuEnabled（state 驱动渲染）',
+    /const on = Boolean\(ui\.danmakuEnabled\)/.test(source))
+  check('点击处理器也用 ui.danmakuEnabled 取反',
+    /setDanmakuEnabled\(!ui\.danmakuEnabled\)/.test(source))
 }
 
 console.log('弹幕层：静态契约（§6.1 类型一.1 那个「点不到暂停键」的回归点）')

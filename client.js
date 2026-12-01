@@ -1368,7 +1368,9 @@ window.__ModuleLoader__.load({
             },
             'aria-hidden': 'true',
           }),
-          danmakuToggle(ui, () => setDanmakuEnabled(!danmaku.enabled)),
+          // 读 ui.danmakuEnabled（React state），不直接读单例 ——
+          // 见 danmakuToggle 里那段注释
+          danmakuToggle(ui, () => setDanmakuEnabled(!ui.danmakuEnabled)),
           blocking && h('div', { style: S.overlay },
             h('div', { style: S.overlayCard },
               h('div', null, statusText),
@@ -1442,15 +1444,20 @@ window.__ModuleLoader__.load({
     /**
      * 弹幕开关。
      *
-     * 三条硬要求：
+     * 四条硬要求：
      *   1. 它是**覆盖层里唯一可点**的东西（canvas 是 pointerEvents:none），
      *      所以必须自己把 pointerEvents 打开；
      *   2. 位置放右上角，避开 `<video controls>` 的播放键与时间条（它们在底部）；
      *   3. 关掉之后必须还能看见它 —— 否则用户关一次就再也开不回来
-     *      （和 §1.4.1 的 guide 是同一个教训）。
+     *      （和 §1.4.1 的 guide 是同一个教训）；
+     *   4. **读 `ui.danmakuEnabled` 而不是 `danmaku.enabled`。**
+     *      直接读单例看着"更直接"，但 React 不会因为单例变化而重渲染 ——
+     *      它之所以恰好能更新，只是因为这次 setDanmakuEnabled 顺手触发了
+     *      setUi。一旦哪天 emit 的键名对不上（这就真发生过一次），
+     *      按钮就会停在旧值上。**state 驱动渲染，单例只负责存**。
      */
     function danmakuToggle(ui, onToggle) {
-      const on = danmaku.enabled
+      const on = Boolean(ui.danmakuEnabled)
       return h('button', {
         style: {
           position: 'absolute', top: 8, right: 8, zIndex: 3,
