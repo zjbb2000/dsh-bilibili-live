@@ -813,8 +813,17 @@ window.__ModuleLoader__.load({
 
     let resizeObserver = null
 
-    function attachDanmaku(stage) {
-      if (!stage) return
+    /**
+     * 弹幕挂载点。
+     *
+     * **不要把 canvas 直接塞进 React 管理的 stage**：stage 的子节点由 React
+     * 协调（缓冲提示、错误遮罩都会进出），手工 appendChild 进去的元素在
+     * React 增删兄弟节点时位置不可预期，极端情况下会被一起摘掉。
+     * 正确做法是让 React 渲染一个空容器（它只认这一个子节点），
+     * 我们只往容器**内部**塞 canvas —— 容器内部不归 React 管。
+     */
+    function attachDanmaku(layer) {
+      if (!layer) return
       detachDanmaku()
       const canvas = document.createElement('canvas')
       canvas.setAttribute('aria-hidden', 'true')
@@ -826,9 +835,9 @@ window.__ModuleLoader__.load({
       canvas.style.zIndex = '1'
       canvas.style.opacity = String(DANMAKU.OPACITY)
       canvas.style.display = danmaku.enabled ? 'block' : 'none'
-      stage.appendChild(canvas)
+      layer.appendChild(canvas)
       danmaku.canvas = canvas
-      danmaku.stage = stage
+      danmaku.stage = layer
       danmaku.ctx = canvas.getContext('2d')
       syncCanvasBox()
 
@@ -1100,7 +1109,8 @@ window.__ModuleLoader__.load({
       const [roomInput, setRoomInput] = React.useState(String(initialRoom))
       const [inputError, setInputError] = React.useState('')
       const [qn, setQn] = React.useState(10000)
-      const stageRef = React.useRef(null)
+      // 弹幕 canvas 的容器（React 渲染的空 div，只作为挂载点，内容归 canvas.js 管）
+      const layerRef = React.useRef(null)
 
       React.useEffect(() => player.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [])
       React.useEffect(() => danmaku.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [])
@@ -1164,7 +1174,7 @@ window.__ModuleLoader__.load({
        * 开关按钮是另一个元素，它是唯一可点的那一块。
        */
       React.useEffect(() => {
-        attachDanmaku(stageRef.current)
+        attachDanmaku(layerRef.current)
         return () => detachDanmaku()
       }, [])
 
@@ -1326,7 +1336,7 @@ window.__ModuleLoader__.load({
         ui.room && ui.room.title && h('div', { style: S.title, title: ui.room.title },
           (ui.room.live ? '● ' : '○ ') + ui.room.title),
 
-        h('div', { style: S.stage, ref: stageRef },
+        h('div', { style: S.stage },
           h('video', {
             ref: videoRef,
             style: S.video,
@@ -1335,6 +1345,16 @@ window.__ModuleLoader__.load({
             'aria-label': '直播间画面',
           }),
           showChip && h('div', { style: S.chip }, statusText),
+          // 弹幕层容器：position:absolute; inset:0；canvas 由 attachDanmaku 塞进来。
+          // 放在 video 之后 → 天然盖在画面上；pointerEvents:none → 吃不到控制条。
+          h('div', {
+            ref: layerRef,
+            style: {
+              position: 'absolute', inset: 0, zIndex: 1,
+              pointerEvents: 'none', overflow: 'hidden',
+            },
+            'aria-hidden': 'true',
+          }),
           danmakuToggle(ui, () => setDanmakuEnabled(!danmaku.enabled)),
           blocking && h('div', { style: S.overlay },
             h('div', { style: S.overlayCard },

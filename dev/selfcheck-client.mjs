@@ -225,9 +225,13 @@ console.log('弹幕层：静态契约（§6.1 类型一.1 那个「点不到暂�
     /canvas\.style\.pointerEvents\s*=\s*'none'/.test(source))
   check('弹幕开关自己打开指针事件（它是覆盖层里唯一可点的那块）',
     /pointerEvents:\s*'auto'/.test(source))
-  // canvas 在 JS 里设 zIndex，按钮在样式对象里设 zIndex —— 两处写法不同，分别断言
-  check('canvas 的 z-index 低于开关按钮',
-    /canvas\.style\.zIndex = '1'/.test(source) && /right: 8, zIndex: 3/.test(source))
+  // 弹幕层容器由 React 渲染（canvas 只往容器内部塞），
+  // 这样 React 增删 stage 的其它子节点时不会把 canvas 一起摘掉
+  check('弹幕层容器由 React 渲染（不直接 appendChild 到 stage）',
+    /ref: layerRef/.test(source) && /layer\.appendChild\(canvas\)/.test(source))
+  check('容器自己是 pointerEvents:none 且盖在 video 之上',
+    /position: 'absolute', inset: 0, zIndex: 1,[\s\S]{0,60}pointerEvents: 'none'/.test(source))
+  check('开关按钮的 z-index 高于弹幕层', /right: 8, zIndex: 3/.test(source))
   check('动画用 rAF 的真实时间戳驱动（不累加 delta）',
     /requestAnimationFrame\(frame\)/.test(source) && /function frame\(now\)/.test(source))
   check('每帧位置由 bornAt 直接算出来（不累加）',
