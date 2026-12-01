@@ -154,6 +154,103 @@ console.log('编码下拉框与实际流的单一真相（截图里"下拉框 HE
   check('单一真相：下拉框与状态栏同源', displayed() === 0)
 }
 
+console.log('弹幕层：轨道算法（§5.6，算错了画面就重叠）')
+{
+  const { laneAvailable, danmakuColor, tickerEntry, DANMAKU } = mod.__test__
+  const SPAN = 800
+  const WIDTH = 120
+  // 一条刚出生的弹幕：right = SPAN + WIDTH，起点 x = SPAN
+  const fresh = [{ lane: 0, width: WIDTH, speed: 100, bornAt: 1000 }]
+
+  check('同轨刚出生 → 不可用（间距不足）',
+    laneAvailable(fresh, 0, WIDTH, 100, SPAN, 1000) === false)
+  check('空轨道 → 可用', laneAvailable([], 0, WIDTH, 100, SPAN, 1000) === true)
+  check('别的轨道 → 可用', laneAvailable(fresh, 1, WIDTH, 100, SPAN, 1000) === true)
+
+  // 过了很久：前一条已经走远，gap 足够
+  check('前一条走远 → 可用', laneAvailable(fresh, 0, WIDTH, 100, SPAN, 1000 + 3000) === true)
+
+  // 追尾判定：后发的更快时必须判不可用
+  const slow = [{ lane: 0, width: WIDTH, speed: 40, bornAt: 1000 }]
+  check('后发更快会追尾 → 不可用',
+    laneAvailable(slow, 0, WIDTH, 200, SPAN, 1000 + 400) === false)
+  check('同样速度且间距够 → 可用',
+    laneAvailable(slow, 0, WIDTH, 40, SPAN, 1000 + 5000) === true)
+
+  check('GAP 是 24', DANMAKU.GAP === 24, String(DANMAKU.GAP))
+  check('在飞上限是 80', DANMAKU.MAX === 80, String(DANMAKU.MAX))
+
+  // 颜色：十进制 → CSS，越界退回白
+  check('十进制转 CSS 颜色', danmakuColor(0xff0000) === '#ff0000', danmakuColor(0xff0000))
+  check('0 当成白（黑在画面上看不见）', danmakuColor(0) === '#ffffff')
+  check('越界退回白', danmakuColor(1e9) === '#ffffff')
+  check('非法输入退回白', danmakuColor('abc') === '#ffffff')
+  check('舰长有自己的颜色（覆盖用户自选色）', danmakuColor(0xffffff, 1) === '#ffd76e')
+
+  // 三种样式的横幅必须能分开
+  const gift = tickerEntry({ kind: 'gift', uname: '甲', giftName: '辣条', num: 3 })
+  const guard = tickerEntry({ kind: 'guard', uname: '乙', guardLevel: 3 })
+  const sc = tickerEntry({ kind: 'superchat', uname: '丙', price: 30, text: '你好', id: '9' })
+  check('礼物横幅', gift && gift.tone === 'gift' && gift.text.includes('辣条'), JSON.stringify(gift))
+  check('舰长横幅', guard && guard.tone === 'guard' && guard.text.includes('舰长'), JSON.stringify(guard))
+  check('SC 横幅', sc && sc.tone === 'superchat' && sc.text.includes('¥30'), JSON.stringify(sc))
+  check('三种 tone 互不相同', new Set([gift.tone, guard.tone, sc.tone]).size === 3)
+  check('普通弹幕不产生横幅', tickerEntry({ kind: 'danmaku' }) === null)
+}
+
+console.log('弹幕层：开关是持久化的，而且开关本身永远看得见')
+{
+  const { danmaku, setDanmakuEnabled } = mod.__test__
+
+  storage.clear()
+  check('缺省是开（关掉之后必须能重开，所以缺省不能是关）', mod.__test__.readEnabledPref() === true)
+
+  setDanmakuEnabled(false)
+  check('关掉后写进 localStorage', storage.get('dsh-bili-live.danmaku-enabled') === '0')
+  check('关掉后单例状态为 false', danmaku.enabled === false)
+  check('重新读取仍是关（刷新后保持用户的关闭）', mod.__test__.readEnabledPref() === false)
+
+  setDanmakuEnabled(true)
+  check('再打开会清掉标记', storage.get('dsh-bili-live.danmaku-enabled') === '1')
+  check('打开后单例状态为 true', danmaku.enabled === true)
+}
+
+console.log('弹幕层：静态契约（§6.1 类型一.1 那个「点不到暂停键」的回归点）')
+{
+  // 这些是"必须写在源码里"的东西，跑不出运行时行为，但漏了就是又踩一次老坑。
+  // 用源码断言钉住，比在文档里写三遍有用。
+  const source = readFileSync(CLIENT, 'utf8')
+
+  check('canvas 不吃指针事件（否则盖住原生控制条）',
+    /canvas\.style\.pointerEvents\s*=\s*'none'/.test(source))
+  check('弹幕开关自己打开指针事件（它是覆盖层里唯一可点的那块）',
+    /pointerEvents:\s*'auto'/.test(source))
+  // canvas 在 JS 里设 zIndex，按钮在样式对象里设 zIndex —— 两处写法不同，分别断言
+  check('canvas 的 z-index 低于开关按钮',
+    /canvas\.style\.zIndex = '1'/.test(source) && /right: 8, zIndex: 3/.test(source))
+  check('动画用 rAF 的真实时间戳驱动（不累加 delta）',
+    /requestAnimationFrame\(frame\)/.test(source) && /function frame\(now\)/.test(source))
+  check('每帧位置由 bornAt 直接算出来（不累加）',
+    /now - item\.bornAt/.test(source) && !/item\.x\s*[-+]=/.test(source))
+  check('弹幕用 SSE 而不是自建 WS', /new window\.EventSource/.test(source))
+  check('SSE 走同一套 cookie 鉴权（不带令牌参数）',
+    /EventSource\(prefix \+ '\/danmaku\?roomId='/.test(source))
+  check('弹幕流在未 open 过时报未被鉴权（无限重连没意义）',
+    /if \(!everOpened\)/.test(source))
+  check('不可见时断开弹幕（它比视频更该停）',
+    /if \(!visible\)[\s\S]{0,400}disconnectDanmaku\(\)/.test(source))
+  check('面板卸载时断开弹幕并拆掉 canvas',
+    /disconnectDanmaku\(\)[\s\S]{0,80}detachDanmaku\(\)/.test(source))
+  check('停止按钮同时停弹幕', /function onStop\([\s\S]{0,120}disconnectDanmaku\(\)/.test(source))
+  check('弹幕状态由 Host 下发，不在前端自造',
+    /addEventListener\('status'/.test(source))
+  check('devicePixelRatio 有处理（否则窄栏里文字发虚）',
+    /devicePixelRatio/.test(source))
+  check('canvas 按视频真实比例取内接矩形（弹幕不飘到黑边上）',
+    /videoWidth/.test(source) && /contentWidth/.test(source))
+  check('轨道满时丢弃而不是排队', /danmaku\.dropped \+= 1/.test(source))
+}
+
 console.log('自动打开策略')
 // 场景 A：从没关过 → 应该自动打开
 storage.clear()

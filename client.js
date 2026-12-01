@@ -530,12 +530,546 @@ window.__ModuleLoader__.load({
       player.reset()
     }
 
+    // ─────────────── 弹幕：盖在视频上的一层 canvas ───────────────
+    /**
+     * 设计约束（全部来自 §6.1 的验收教训）：
+     *   1. **覆盖层不吃指针事件**。canvas 是 `pointerEvents:'none'`，
+     *      唯一可点的是右上角那颗开关按钮 —— 否则用户又点不到原生控制条。
+     *   2. **不可见就停**。面板被折叠时 SSE 与 rAF 都要停，
+     *      弹幕是一条永不结束的连接，比视频更该停。
+     *   3. **状态由真实事件推进**。弹幕连上了但没 AUTH_REPLY 时显示"连接中"，
+     *      不能一 open 就显示"已连接"。
+     *   4. **动画用 requestAnimationFrame 的真实时间戳**驱动，不累加 delta
+     *      （§5.6：累加 delta 在关闭垂直同步后会跑飞）。
+     */
+    const DANMAKU = {
+      GAP: 24,            // 同轨最小水平间距（px）
+      MAX: 80,            // 在飞上限；轨道满时丢弃新弹幕，不排队
+      AREA: 0.45,         // 最多占画面高度的比例
+      OPACITY: 0.92,
+      TICKER_MS: 4200,    // 礼物 / 舰长 / SC 那条横幅停留时长
+      TICKER_MAX: 3,
+    }
+
+    const DANMAKU_ENABLED_KEY = 'dsh-bili-live.danmaku-enabled'
+
+    /**
+     * 弹幕单例。
+     *
+     * `enabled` 是唯一真相：按钮、canvas、SSE 三处都读它，不各自存一份
+     * （§6.1 第 7 条：两份 state 互相镜像必然会不一致）。
+     */
+    const danmaku = {
+      enabled: true,
+      roomId: '',
+      source: null,        // EventSource
+      status: 'idle',      // idle | connecting | connected | reconnecting | offline | error | unauthenticated
+      detail: '',
+      popularity: 0,
+      received: 0,
+      dropped: 0,
+      items: [],           // 在飞的滚动弹幕
+      ticker: [],          // 底部横幅（礼物 / 舰长 / SC）
+      canvas: null,
+      ctx: null,
+      stage: null,
+      raf: null,
+      lastFrameAt: 0,
+      fontSize: 16,
+      content: { x: 0, y: 0, width: 0, height: 0 },
+      observers: new Set(),
+
+      emit(patch) {
+        for (const fn of this.observers) fn(patch)
+      },
+      subscribe(fn) {
+        this.observers.add(fn)
+        return () => this.observers.delete(fn)
+      },
+
+      /** 清掉所有在飞内容（换台、停止时调用）。 */
+      clear() {
+        this.items.length = 0
+        this.ticker.length = 0
+        this.received = 0
+        this.dropped = 0
+        this.popularity = 0
+        if (this.ctx && this.canvas) {
+          const { width, height } = this.canvas.getBoundingClientRect()
+          this.ctx.clearRect(0, 0, width, height)
+        }
+      },
+    }
+
+    function readEnabledPref() {
+      const s = store()
+      if (s === null) return true
+      const raw = s.getItem(DANMAKU_ENABLED_KEY)
+      // 缺省是开。关掉之后必须靠那颗按钮重新打开 —— 按钮一直在，不会锁死。
+      return raw !== '0'
+    }
+
+    function writeEnabledPref(value) {
+      const s = store()
+      if (s !== null) s.setItem(DANMAKU_ENABLED_KEY, value ? '1' : '0')
+    }
+
+    danmaku.enabled = readEnabledPref()
+
+    /**
+     * 轨道是否可用（§5.6 的追尾判定）。
+     *
+     * 抽成纯函数是为了能离线自检 —— 这是这一段里唯一"算错了画面就乱"的部分。
+     *
+     * @param {Array} items 所有在飞弹幕（会只看同轨的）
+     * @param {number} lane 目标轨道
+     * @param {number} width 新弹幕宽度
+     * @param {number} speed 新弹幕速度（px/s）
+     * @param {number} span 画布宽度（新弹幕的起点）
+     * @param {number} now 当前时间（ms）
+     * @returns {boolean}
+     */
+    function laneAvailable(items, lane, width, speed, span, now) {
+      const mine = items.filter((item) => item.lane === lane)
+      for (const prev of mine) {
+        const age = (now - prev.bornAt) / 1000
+        const prevRight = span - prev.speed * age + prev.width
+        // 新弹幕从 span 起步，gap 是它到前一条右边缘的距离
+        const gap = span - prevRight
+        if (gap < DANMAKU.GAP) return false
+        // 追尾：后发的更快时，算前一条还要多久离场
+        if (speed > prev.speed) {
+          const catchUp = (gap - DANMAKU.GAP) / (speed - prev.speed)
+          const prevRemain = prevRight / prev.speed
+          if (catchUp < prevRemain) return false
+        }
+      }
+      return true
+    }
+
+    /** 从 B 站十进制颜色转 CSS 颜色；越界就退回白。 */
+    function danmakuColor(value, guardLevel) {
+      // 舰长固定用醒目色，覆盖用户自选色（B 站自己也是这么做的）
+      if (guardLevel === 1) return '#ffd76e'
+      if (guardLevel === 2) return '#e8b6ff'
+      if (guardLevel === 3) return '#9fd8ff'
+      const n = Number(value)
+      if (!Number.isFinite(n) || n < 0 || n > 0xffffff) return '#ffffff'
+      // 纯黑在深色画面里等于看不见，B 站也把它当默认白处理
+      if (n === 0) return '#ffffff'
+      return '#' + n.toString(16).padStart(6, '0')
+    }
+
+    /** 礼物 / 舰长 / SC 的横幅文案与配色（三种样式要能一眼分开）。 */
+    function tickerEntry(event) {
+      if (event.kind === 'gift') {
+        return {
+          tone: 'gift',
+          text: event.uname + ' 送出 ' + event.giftName + ' ×' + event.num,
+        }
+      }
+      if (event.kind === 'combo') {
+        return { tone: 'gift', text: event.uname + ' 连击 ' + event.giftName + ' ×' + event.num }
+      }
+      if (event.kind === 'guard') {
+        const name = { 1: '总督', 2: '提督', 3: '舰长' }[event.guardLevel] || '舰长'
+        return { tone: 'guard', text: event.uname + ' 开通了 ' + name }
+      }
+      if (event.kind === 'superchat') {
+        return {
+          tone: 'superchat',
+          text: (event.uname || '观众') + ' ¥' + event.price + '：' + event.text,
+          id: event.id,
+        }
+      }
+      return null
+    }
+
+    /** 收一条弹幕事件；不排队，满了就丢。 */
+    function pushDanmaku(event) {
+      if (!danmaku.enabled) return
+      const ctx = danmaku.ctx
+      if (!ctx) return
+
+      if (event.kind === 'watched') {
+        danmaku.popularity = event.num
+        danmaku.emit({ popularity: event.num })
+        return
+      }
+      if (event.kind === 'fans') {
+        danmaku.emit({ popularity: danmaku.popularity })
+        return
+      }
+      if (event.kind === 'superchat-delete') {
+        danmaku.ticker = danmaku.ticker.filter((row) => !event.ids.includes(row.id))
+        return
+      }
+
+      const entry = tickerEntry(event)
+      if (entry) {
+        danmaku.ticker.push({ ...entry, bornAt: performance.now() })
+        if (danmaku.ticker.length > DANMAKU.TICKER_MAX) danmaku.ticker.shift()
+        ensureLoop()
+        return
+      }
+
+      if (event.kind !== 'danmaku') return
+
+      danmaku.received += 1
+      if (danmaku.items.length >= DANMAKU.MAX) {
+        // 有意 backpressure：宁可丢新弹幕，也不积压过时弹幕
+        danmaku.dropped += 1
+        return
+      }
+
+      const text = String(event.text || '').trim()
+      if (text === '') return
+
+      ctx.font = fontSpec(danmaku.fontSize)
+      const width = ctx.measureText(text).width
+      const span = danmaku.content.width
+      // §5.6：长弹幕天然更快，保证所有弹幕的过屏时间一致
+      const speed = (span + width) / 8
+      const now = performance.now()
+      const lanes = laneCount()
+      let lane = -1
+      for (let i = 0; i < lanes; i += 1) {
+        if (laneAvailable(danmaku.items, i, width, speed, span, now)) { lane = i; break }
+      }
+      if (lane < 0) {
+        danmaku.dropped += 1
+        return
+      }
+      danmaku.items.push({
+        text,
+        width,
+        speed,
+        lane,
+        bornAt: now,
+        color: danmakuColor(event.color, event.guardLevel),
+        guardLevel: event.guardLevel || 0,
+        medal: event.medalName || '',
+        size: danmaku.fontSize,
+      })
+      ensureLoop()
+    }
+
+    function fontSpec(size) {
+      // 窄面板里用无衬线；字重加粗是为了压在画面上还能读
+      return '600 ' + size + 'px system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif'
+    }
+
+    function laneCount() {
+      const laneHeight = danmaku.fontSize * 1.55
+      if (laneHeight <= 0) return 0
+      return Math.max(1, Math.floor((danmaku.content.height * DANMAKU.AREA) / laneHeight))
+    }
+
+    /**
+     * 让 canvas 贴合**视频内容区**，而不是整个 stage。
+     *
+     * `<video>` 是 `objectFit: contain`，窄面板 + 16:9 必然留黑边。
+     * 弹幕飘在黑边上会显得"跑到画面外"，所以按视频真实比例算内接矩形。
+     */
+    function syncCanvasBox() {
+      const canvas = danmaku.canvas
+      const stage = danmaku.stage
+      if (!canvas || !stage) return
+      const rect = stage.getBoundingClientRect()
+      const width = Math.max(1, Math.round(rect.width))
+      const height = Math.max(1, Math.round(rect.height))
+      const dpr = window.devicePixelRatio || 1
+      if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+        canvas.width = Math.round(width * dpr)
+        canvas.height = Math.round(height * dpr)
+      }
+      canvas.style.width = width + 'px'
+      canvas.style.height = height + 'px'
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      danmaku.ctx = ctx
+      // 每次重设尺寸后 transform 会被重置，必须重新设
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+
+      // 内接矩形：跟着视频真实比例走
+      const video = player.video
+      const vw = (video && video.videoWidth) || 16
+      const vh = (video && video.videoHeight) || 9
+      const scale = Math.min(width / vw, height / vh)
+      const contentWidth = vw * scale
+      const contentHeight = vh * scale
+      danmaku.content = {
+        x: (width - contentWidth) / 2,
+        y: (height - contentHeight) / 2,
+        width: contentWidth,
+        height: contentHeight,
+      }
+      // 字号跟着画面宽度自适应：窄栏里 16px、宽一点的浮窗里 22px
+      danmaku.fontSize = Math.round(Math.min(22, Math.max(13, contentWidth / 22)))
+    }
+
+    let resizeObserver = null
+
+    function attachDanmaku(stage) {
+      if (!stage) return
+      detachDanmaku()
+      const canvas = document.createElement('canvas')
+      canvas.setAttribute('aria-hidden', 'true')
+      canvas.style.position = 'absolute'
+      canvas.style.inset = '0'
+      canvas.style.width = '100%'
+      canvas.style.height = '100%'
+      canvas.style.pointerEvents = 'none'   // ★ 不吃指针事件，原生控制条才点得到
+      canvas.style.zIndex = '1'
+      canvas.style.opacity = String(DANMAKU.OPACITY)
+      canvas.style.display = danmaku.enabled ? 'block' : 'none'
+      stage.appendChild(canvas)
+      danmaku.canvas = canvas
+      danmaku.stage = stage
+      danmaku.ctx = canvas.getContext('2d')
+      syncCanvasBox()
+
+      if (typeof window.ResizeObserver === 'function') {
+        resizeObserver = new window.ResizeObserver(() => syncCanvasBox())
+        resizeObserver.observe(stage)
+      }
+    }
+
+    function detachDanmaku() {
+      stopLoop()
+      danmaku.clear()
+      if (resizeObserver) {
+        try { resizeObserver.disconnect() } catch { /* 忽略 */ }
+        resizeObserver = null
+      }
+      if (danmaku.canvas && danmaku.canvas.parentNode) {
+        danmaku.canvas.parentNode.removeChild(danmaku.canvas)
+      }
+      danmaku.canvas = null
+      danmaku.ctx = null
+      danmaku.stage = null
+    }
+
+    function ensureLoop() {
+      if (danmaku.raf !== null) return
+      if (typeof window.requestAnimationFrame !== 'function') return
+      danmaku.raf = window.requestAnimationFrame(frame)
+    }
+
+    function stopLoop() {
+      if (danmaku.raf !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(danmaku.raf)
+      }
+      danmaku.raf = null
+    }
+
+    /**
+     * 渲染帧。
+     *
+     * `now` 是 rAF 给的**真实时间戳**（与 performance.now() 同一时基），
+     * 每条弹幕的 x 由 `bornAt` 直接算出来，不做任何增量累加 ——
+     * 丢帧、切后台、关垂直同步都不会让速度跑偏。
+     */
+    function frame(now) {
+      danmaku.raf = null
+      const ctx = danmaku.ctx
+      const canvas = danmaku.canvas
+      if (!ctx || !canvas) return
+      const { width, height } = canvas.getBoundingClientRect()
+      ctx.clearRect(0, 0, width, height)
+      if (!danmaku.enabled) return
+
+      const laneHeight = danmaku.fontSize * 1.55
+      const top = danmaku.content.y + 4
+
+      const alive = []
+      for (const item of danmaku.items) {
+        const age = (now - item.bornAt) / 1000
+        const x = danmaku.content.width - item.speed * age
+        // 右边缘也出画才算走完
+        if (x + item.width < 0) continue
+        alive.push(item)
+        const y = top + item.lane * laneHeight + item.size
+        ctx.font = fontSpec(item.size)
+        ctx.textBaseline = 'alphabetic'
+        // 描边保证在亮画面上也读得清
+        ctx.lineWidth = Math.max(2, item.size / 7)
+        ctx.strokeStyle = 'rgba(0,0,0,.72)'
+        ctx.lineJoin = 'round'
+        ctx.strokeText(item.text, x, y)
+        ctx.fillStyle = item.color
+        ctx.fillText(item.text, x, y)
+      }
+      danmaku.items = alive
+
+      drawTicker(ctx, now, width, height)
+
+      // 还有内容就继续画，画完就停下（不要把 rAF 空转成常驻的 CPU 饼）
+      if (danmaku.items.length > 0 || danmaku.ticker.length > 0) ensureLoop()
+    }
+
+    /** 底部横幅：礼物 / 舰长 / SC 三种配色，逐条淡出。 */
+    function drawTicker(ctx, now, width, height) {
+      if (danmaku.ticker.length === 0) return
+      const rows = []
+      for (const row of danmaku.ticker) {
+        const age = now - row.bornAt
+        if (age > DANMAKU.TICKER_MS) continue
+        rows.push({ ...row, alpha: Math.min(1, (DANMAKU.TICKER_MS - age) / 700) })
+      }
+      danmaku.ticker = danmaku.ticker.filter((row) => now - row.bornAt <= DANMAKU.TICKER_MS)
+      const size = Math.max(11, Math.round(danmaku.fontSize * 0.78))
+      const lineHeight = size + 10
+      const bottom = danmaku.content.y + danmaku.content.height - 8
+      ctx.font = '600 ' + size + 'px system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif'
+      ctx.textBaseline = 'middle'
+      const tones = {
+        gift: { bg: 'rgba(60,40,120,.78)', fg: '#ffd76e' },
+        guard: { bg: 'rgba(120,60,20,.80)', fg: '#ffc98a' },
+        superchat: { bg: 'rgba(10,90,150,.84)', fg: '#ffffff' },
+      }
+      rows.forEach((row, index) => {
+        const tone = tones[row.tone] || tones.gift
+        const y = bottom - (rows.length - 1 - index) * lineHeight
+        const maxWidth = danmaku.content.width - 16
+        let text = row.text
+        while (text.length > 4 && ctx.measureText(text).width > maxWidth - 16) {
+          text = text.slice(0, -2)
+        }
+        if (text !== row.text) text += '…'
+        const textWidth = ctx.measureText(text).width
+        ctx.globalAlpha = Math.max(0, row.alpha)
+        ctx.fillStyle = tone.bg
+        roundRect(ctx, danmaku.content.x + 8, y - lineHeight / 2 + 2, textWidth + 16, lineHeight - 4, 4)
+        ctx.fill()
+        ctx.fillStyle = tone.fg
+        ctx.fillText(text, danmaku.content.x + 16, y + 1)
+        ctx.globalAlpha = 1
+      })
+    }
+
+    function roundRect(ctx, x, y, width, height, radius) {
+      const r = Math.min(radius, width / 2, height / 2)
+      ctx.beginPath()
+      ctx.moveTo(x + r, y)
+      ctx.arcTo(x + width, y, x + width, y + height, r)
+      ctx.arcTo(x + width, y + height, x, y + height, r)
+      ctx.arcTo(x, y + height, x, y, r)
+      ctx.arcTo(x, y, x + width, y, r)
+      ctx.closePath()
+    }
+
+    /** 开关弹幕：清屏 + 停/启 SSE 之外的一切都由这个函数说了算。 */
+    function setDanmakuEnabled(value) {
+      danmaku.enabled = Boolean(value)
+      writeEnabledPref(danmaku.enabled)
+      if (danmaku.canvas) danmaku.canvas.style.display = danmaku.enabled ? 'block' : 'none'
+      if (!danmaku.enabled) {
+        stopLoop()
+        danmaku.clear()
+      } else if (danmaku.roomId) {
+        connectDanmaku(danmaku.roomId)
+        ensureLoop()
+      }
+      danmaku.emit({ enabled: danmaku.enabled })
+    }
+
+    /** 关掉弹幕流（换台、停止、隐藏、卸载时都要调）。 */
+    function disconnectDanmaku() {
+      if (danmaku.source) {
+        try { danmaku.source.close() } catch { /* 忽略 */ }
+        danmaku.source = null
+      }
+      danmaku.roomId = ''
+      danmaku.status = 'idle'
+      danmaku.detail = ''
+      // 连接断了就不该继续画：残留的"已连接"状态会让人以为弹幕还活着
+      danmaku.emit({ danmakuStatus: 'idle', danmakuDetail: '', popularity: 0 })
+    }
+
+    /**
+     * 连上某个房间的弹幕流。
+     *
+     * 用 `EventSource`（SSE）而不是自建 WebSocket：宿主已经把 cookie 鉴权
+     * 做在普通 HTTP 路由上了（§1.11），自建 WS 就得为 upgrade 再造一套。
+     * 详细理由见 Host 半 `streamDanmaku()` 的注释。
+     */
+    function connectDanmaku(roomId) {
+      if (!danmaku.enabled) return
+      if (danmaku.roomId === roomId && danmaku.source) return
+      if (typeof window.EventSource !== 'function') {
+        danmaku.status = 'error'
+        danmaku.detail = '当前运行时不支持 EventSource'
+        danmaku.emit({ danmakuStatus: 'error', danmakuDetail: danmaku.detail })
+        return
+      }
+      disconnectDanmaku()
+      danmaku.roomId = roomId
+      danmaku.status = 'connecting'
+      danmaku.detail = ''
+      danmaku.emit({ danmakuStatus: 'connecting', danmakuDetail: '' })
+
+      const { prefix } = config()
+      // EventSource 同源请求会自动带 cookie —— 不需要任何令牌参数
+      const source = new window.EventSource(prefix + '/danmaku?roomId=' + encodeURIComponent(roomId))
+      danmaku.source = source
+
+      let everOpened = false
+      source.onopen = () => {
+        everOpened = true
+      }
+      source.addEventListener('status', (message) => {
+        let payload = {}
+        try { payload = JSON.parse(message.data) } catch { return }
+        // ★ 只认 Host 转发的真实状态，不在前端自己猜（§6.1 类型一.3）
+        danmaku.status = payload.state || 'connecting'
+        danmaku.detail = payload.detail || ''
+        danmaku.emit({ danmakuStatus: danmaku.status, danmakuDetail: danmaku.detail })
+      })
+      source.addEventListener('danmaku', (message) => {
+        let payload = {}
+        try { payload = JSON.parse(message.data) } catch { return }
+        pushDanmaku(payload)
+        if (danmaku.status !== 'connected') {
+          danmaku.status = 'connected'
+          danmaku.emit({ danmakuStatus: 'connected', danmakuDetail: '' })
+        }
+      })
+      source.addEventListener('popularity', (message) => {
+        let payload = {}
+        try { payload = JSON.parse(message.data) } catch { return }
+        danmaku.popularity = payload.popularity || 0
+        danmaku.emit({ popularity: danmaku.popularity })
+      })
+      source.onerror = () => {
+        // EventSource 自己会重连；这里只负责把状态说清楚。
+        // 从来没 open 过 = 大概率是 401（没通过 DSH 登录校验），
+        // 那种情况无限重连没有意义，必须让用户去刷新页面。
+        if (!everOpened) {
+          danmaku.status = 'unauthenticated'
+          danmaku.detail = '弹幕流没有建立：页面可能没通过 DSH 登录校验，刷新页面再试'
+          danmaku.emit({ danmakuStatus: danmaku.status, danmakuDetail: danmaku.detail })
+          try { source.close() } catch { /* 忽略 */ }
+          if (danmaku.source === source) danmaku.source = null
+          return
+        }
+        danmaku.status = 'reconnecting'
+        danmaku.detail = '弹幕连接断开，正在重连'
+        danmaku.emit({ danmakuStatus: danmaku.status, danmakuDetail: danmaku.detail })
+      }
+    }
+
     // ─────────────── React 组件 ───────────────
     const INITIAL_UI = {
       status: 'idle', stream: null, room: null, error: null, note: null,
       retryable: false, hevcBlocked: false, effectiveCodec: 0,
       // undefined = 还没探测过
       hevcSupported: undefined,
+      // 弹幕层的真实状态（Host 经 SSE 下发的，不是前端猜的）
+      danmakuStatus: 'idle',
+      danmakuDetail: '',
+      danmakuEnabled: danmaku.enabled,
+      popularity: 0,
     }
 
     /**
@@ -563,8 +1097,10 @@ window.__ModuleLoader__.load({
       const [roomInput, setRoomInput] = React.useState(String(initialRoom))
       const [inputError, setInputError] = React.useState('')
       const [qn, setQn] = React.useState(10000)
+      const stageRef = React.useRef(null)
 
       React.useEffect(() => player.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [])
+      React.useEffect(() => danmaku.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [])
 
       /**
        * 「编码」下拉框显示的是**实际生效的编码**，不是用户点过的那个。
@@ -610,9 +1146,23 @@ window.__ModuleLoader__.load({
             video.removeEventListener('stalled', onStalled)
             video.removeEventListener('pause', onPause)
           }
+          disconnectDanmaku()
+          detachDanmaku()
           stopPlayback()
           player.video = null
         }
+      }, [])
+
+      /**
+       * 弹幕层挂在 stage 上。
+       *
+       * canvas 是 DOM 元素而不是 React 渲染出来的 —— 每帧重绘不该过 React，
+       * 而且它必须**盖在 <video> 之上但完全不吃指针事件**（§6.1 类型一.1）。
+       * 开关按钮是另一个元素，它是唯一可点的那一块。
+       */
+      React.useEffect(() => {
+        attachDanmaku(stageRef.current)
+        return () => detachDanmaku()
       }, [])
 
       /**
@@ -621,11 +1171,19 @@ window.__ModuleLoader__.load({
        */
       React.useEffect(() => {
         const video = player.video
-        if (!video) return
         if (!visible) {
-          try { video.pause() } catch { /* 忽略 */ }
+          if (video) {
+            try { video.pause() } catch { /* 忽略 */ }
+          }
+          // ★ 弹幕比视频更该停：它是一条永不结束的连接，
+          //   还要持续跑 rAF 重绘。看不见就没理由烧 CPU 和流量。
+          disconnectDanmaku()
+          stopLoop()
+          return
         }
-      }, [visible])
+        // 重新可见：如果还有在播的房间，把弹幕接回来
+        if (player.roomId) connectDanmaku(player.roomId)
+      }, [visible, ui.status])
 
       // 再次导航到同一房间时也能重开（revision 每次导航 +1）
       const revision = (navigation && navigation.revision) || 0
@@ -649,7 +1207,17 @@ window.__ModuleLoader__.load({
           return
         }
         setInputError('')
+        // 弹幕和视频是两条独立的通道：视频挂了弹幕还能看，反过来也一样
+        danmaku.clear()
+        connectDanmaku(roomId)
         await play(roomId, qn, codec)
+      }
+
+      /** 停止：视频与弹幕一起停，否则画面没了弹幕还在飘。 */
+      function onStop() {
+        disconnectDanmaku()
+        danmaku.clear()
+        stopPlayback()
       }
 
       function onQuality(value) {
@@ -723,7 +1291,7 @@ window.__ModuleLoader__.load({
             disabled: ui.status === 'resolving',
           }, ui.status === 'resolving' ? '取流中' : '播放'),
           h('button', {
-            style: S.btn, onClick: stopPlayback,
+            style: S.btn, onClick: onStop,
             disabled: ui.status === 'idle' && !player.roomId,
           }, '停止'),
         ),
@@ -755,7 +1323,7 @@ window.__ModuleLoader__.load({
         ui.room && ui.room.title && h('div', { style: S.title, title: ui.room.title },
           (ui.room.live ? '● ' : '○ ') + ui.room.title),
 
-        h('div', { style: S.stage },
+        h('div', { style: S.stage, ref: stageRef },
           h('video', {
             ref: videoRef,
             style: S.video,
@@ -764,6 +1332,7 @@ window.__ModuleLoader__.load({
             'aria-label': '直播间画面',
           }),
           showChip && h('div', { style: S.chip }, statusText),
+          danmakuToggle(ui, () => setDanmakuEnabled(!danmaku.enabled)),
           blocking && h('div', { style: S.overlay },
             h('div', { style: S.overlayCard },
               h('div', null, statusText),
@@ -797,8 +1366,70 @@ window.__ModuleLoader__.load({
             (ui.stream.media ? ' · ' + ui.stream.media.width + '×' + ui.stream.media.height : '')),
         ),
 
+        // 弹幕状态单独一行：它和视频是两条通道，混在一行会互相淹没
+        h('div', { style: S.row, 'aria-live': 'polite' },
+          h('span', { style: S.meta }, '弹幕'),
+          h('span', { style: danmakuStatusStyle(ui.danmakuStatus) }, danmakuStatusText(ui.danmakuStatus)),
+          ui.popularity > 0 && h('span', { style: S.meta }, ' · 人气 ' + ui.popularity),
+          ui.danmakuDetail && h('span', { style: S.meta }, ' · ' + ui.danmakuDetail),
+        ),
+
         ui.note && h('div', { style: S.warn }, ui.note),
       )
+    }
+
+    /** 弹幕状态文案（只有这一处映射，别在按钮上再写一套）。 */
+    function danmakuStatusText(state) {
+      return {
+        idle: '未开始',
+        connecting: '连接中…',
+        handshaking: '握手中…',
+        connected: '已连接',
+        reconnecting: '重连中…',
+        offline: '房间未开播',
+        error: '出错',
+        unauthenticated: '未通过登录校验',
+      }[state] || String(state || '未知')
+    }
+
+    function danmakuStatusStyle(state) {
+      if (state === 'connected') return { ...S.meta, color: 'var(--dsw-alias-state-success-primary)' }
+      if (state === 'error' || state === 'unauthenticated') {
+        return { ...S.meta, color: 'var(--dsw-alias-state-error-primary)' }
+      }
+      if (state === 'offline' || state === 'reconnecting') {
+        return { ...S.meta, color: 'var(--dsw-alias-state-warn-primary)' }
+      }
+      return S.meta
+    }
+
+    /**
+     * 弹幕开关。
+     *
+     * 三条硬要求：
+     *   1. 它是**覆盖层里唯一可点**的东西（canvas 是 pointerEvents:none），
+     *      所以必须自己把 pointerEvents 打开；
+     *   2. 位置放右上角，避开 `<video controls>` 的播放键与时间条（它们在底部）；
+     *   3. 关掉之后必须还能看见它 —— 否则用户关一次就再也开不回来
+     *      （和 §1.4.1 的 guide 是同一个教训）。
+     */
+    function danmakuToggle(ui, onToggle) {
+      const on = danmaku.enabled
+      return h('button', {
+        style: {
+          position: 'absolute', top: 8, right: 8, zIndex: 3,
+          height: 22, padding: '0 8px', borderRadius: 999, cursor: 'pointer',
+          border: '1px solid rgba(255,255,255,.35)',
+          background: on ? 'rgba(0,0,0,.62)' : 'rgba(0,0,0,.42)',
+          color: on ? '#fff' : 'rgba(255,255,255,.7)',
+          font: '11px/1 system-ui, -apple-system, sans-serif',
+          pointerEvents: 'auto',
+        },
+        onClick: onToggle,
+        'aria-pressed': on ? 'true' : 'false',
+        'aria-label': on ? '关闭弹幕' : '打开弹幕',
+        title: on ? '关闭弹幕' : '打开弹幕',
+      }, on ? '弹幕 开' : '弹幕 关')
     }
 
     function TitleChip() {
@@ -847,6 +1478,14 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots'],
+      /**
+       * 只暴露给自检脚本用的纯函数与单例。
+       *
+       * 宿主的 loader 不读这个字段，多一个键没有副作用；
+       * 而弹幕轨道算法（laneAvailable）是这一段里唯一"算错了画面就乱"
+       * 的部分 —— 它必须在离线自检里能被驱动，而不是靠人眼看弹幕有没有重叠。
+       */
+      __test__: { laneAvailable, danmakuColor, danmaku, tickerEntry, DANMAKU, setDanmakuEnabled, readEnabledPref },
       apply(ctx) {
         // ── 1. 注册 tab 类型 ──
         //
