@@ -67,6 +67,17 @@ const mod = registration.factory((name) => {
   throw new Error('unexpected require: ' + name)
 })
 
+console.log('依赖声明（重启后右侧栏入口消失的根因）')
+// Cordis 的服务通知只发给 inject 里声明了该服务的 fiber（reflect.ts notify()）：
+// 只写 ['slots'] 时，首次安装因为 ui-sidebar-right 恰好先 activate 而侥幸可用，
+// 冷重启后本包可能先跑，ctx.get('sidebarRightTabs') 拿到 undefined 就再也不会被唤醒。
+// 把这三个服务声明为硬依赖，fiber 会等待它们就绪，顺序变化也会被 reload 重驱。
+for (const service of ['slots', 'sidebarRightTabs', 'sidebarRight']) {
+  check(`inject 声明了 ${service}（冷启动等待服务就绪）`,
+    Array.isArray(mod.inject) && mod.inject.includes(service),
+    JSON.stringify(mod.inject))
+}
+
 // ── 假 ctx：记录所有注册意图 ──
 function makeCtx(initialLayout) {
   const log = {

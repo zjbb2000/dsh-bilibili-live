@@ -1520,7 +1520,15 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      // ★ 冷启动回归（重启 DSH 后右侧栏入口消失）：
+      // ctx.get() 只能同步读到"此刻已经 provide 的服务"。reload 顺序不保证
+      // ui-sidebar-right 先于本包激活：首次安装时它已经在前，ctx.get 侥幸成功；
+      // 重启时本包可能先跑，ctx.get 返回 undefined，于是 tab/guide 全不注册，
+      // 而 Cordis 的 service 通知只发给 inject 里声明了该服务的 fiber
+      // （reflect.ts 的 notify()：if (!(name in fiber.inject)) continue），
+      // 本包就永远不会再被唤醒。把三个服务都声明成硬依赖，fiber 会等待它们
+      // 就绪后才激活，且顺序变化时由 Cordis 自动 reload。
+      inject: ['slots', 'sidebarRightTabs', 'sidebarRight'],
       /**
        * 只暴露给自检脚本用的纯函数与单例。
        *
@@ -1565,7 +1573,16 @@ window.__ModuleLoader__.load({
         ctx.effect(() => {
           const right = ctx.get('sidebarRight')
           if (!right || typeof right.registerCloseHandler !== 'function') return () => {}
-          return right.registerCloseHandler(KIND, () => { markClosed() })
+          // 宿主对同一 kind 只接受一个处理器，重复注册会直接抛错。
+          // Cordis 因 inject 依赖变化而 reload 时，旧 fiber 的 effect 可能
+          // 尚未完全清理；用 try/catch 兜住，别让一个已经存在的处理器把
+          // 整个插件 fiber 拖进 FAILED（那会连带 slot 注册一起消失）。
+          try {
+            return right.registerCloseHandler(KIND, () => { markClosed() })
+          } catch (e) {
+            console.warn('[dsh-bili-live] registerCloseHandler 已存在，跳过：' + (e && e.message))
+            return () => {}
+          }
         })
 
         // ── 4. 需要时自动停靠打开（等 seats 就绪）──
