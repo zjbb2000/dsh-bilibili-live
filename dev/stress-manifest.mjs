@@ -19,7 +19,7 @@ const ctx = {
   on(event, listener) { if (event === 'webserver/index-inject') injectListener = listener; return () => {} },
   webServer: { register(route) { resource = route.resource; return () => {} }, getOrigin: () => 'http://127.0.0.1:65020' },
 }
-apply(ctx)
+await apply(ctx)
 const table = []
 injectListener(table)
 const token = table.find((row) => row.kind === 'global').value.token

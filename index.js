@@ -14,7 +14,8 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -27,6 +28,36 @@ import {
 } from './bili.js'
 
 export const name = 'dsh-bili-live'
+
+/**
+ * 令牌落盘位置：`$DSH_HOME/storages/dsh-bili-live/api-token`。
+ *
+ * 用 DSH_HOME 而不是包目录 —— 包是被 link 进 profile 的源码目录，
+ * 往里写状态文件会污染 git 工作区。
+ */
+function tokenPath() {
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  return join(home, 'storages', 'dsh-bili-live', 'api-token')
+}
+
+/** 读取已有令牌；没有就生成一个并落盘（0600）。读失败则退回内存令牌，不阻塞插件加载。 */
+async function loadOrCreateToken() {
+  const file = tokenPath()
+  try {
+    const existing = (await readFile(file, 'utf8')).trim()
+    if (/^[0-9a-f]{32}$/.test(existing)) return existing
+  } catch {
+    // 首次运行或文件不可读，往下生成
+  }
+  const fresh = randomBytes(16).toString('hex')
+  try {
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(file, fresh + '\n', { mode: 0o600 })
+  } catch (e) {
+    console.warn('[dsh-bili-live] 令牌无法落盘，本次使用进程内令牌：' + (e && e.message))
+  }
+  return fresh
+}
 
 /** webServer 提供 HTTP 路由能力。 */
 export const inject = ['webServer']
@@ -55,12 +86,18 @@ function badRoom(roomId) {
   return !/^\d{1,12}$/.test(roomId)
 }
 
-export function apply(ctx) {
+export async function apply(ctx) {
   /**
-   * 每个进程一份一次性令牌：经 index injection 下发到页面（global 行）。
-   * 目的是不让本机其它进程把 /bili-live-api 当成带 B 站凭据的开放代理。
+   * 令牌：**必须跨 Host 重启保持稳定**，否则每次改插件/重装都会让所有已打开的页面失效。
+   *
+   * 之前的实现是每进程 `randomBytes()` —— 后果是"重装插件后用户点播放，
+   * 界面停在『令牌无效，请刷新页面』"，而用户并不知道自己需要刷新。
+   * 现在令牌落盘到 profile 目录，重启后仍是同一个值。
+   *
+   * 安全边界没有变化：令牌只经 index injection 下发到页面，
+   * 本机其它进程拿不到；磁盘上文件权限 0600。
    */
-  const token = randomBytes(16).toString('hex')
+  const token = await loadOrCreateToken()
 
   ctx.effect(() => ctx.on('webserver/index-inject', (table) => {
     table.push({ kind: 'global', name: '__DSH_BILI_LIVE__', value: { token, prefix: PREFIX } })
@@ -81,7 +118,16 @@ export function apply(ctx) {
         }
 
         // ── 令牌校验：其余路由一律要 ──
-        if (given !== token) return json({ ok: false, error: '令牌无效，请刷新页面' }, 403)
+        //
+        // 页面里注入的令牌会随页面一起存活；Host 重启后页面上的那份可能已经过时。
+        // 这里回 409 并给出明确文案，让前端能提示"请刷新页面"，而不是含糊的 403。
+        if (given !== token) {
+          return json({
+            ok: false,
+            error: '插件已重载，令牌已更新，请刷新页面',
+            reason: 'stale-token',
+          }, 409)
+        }
 
         // ── hls.js：自建路由，理由见文件头注释 ──
         if (route === '/asset/hls.min.js') {

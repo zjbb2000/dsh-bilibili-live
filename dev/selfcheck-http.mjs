@@ -41,7 +41,7 @@ const ctx = {
   },
 }
 
-apply(ctx)
+await apply(ctx)
 check('apply 注册了 prefix 路由', typeof resource === 'function')
 
 const table = []
@@ -66,7 +66,9 @@ console.log('令牌与基础路由')
   const ping = await callJson('/bili-live-api/ping')
   check('/ping 免令牌', ping.status === 200 && ping.body.ok === true, JSON.stringify(ping.body))
   const denied = await callJson('/bili-live-api/room?roomId=6')
-  check('无令牌被拒 403', denied.status === 403, String(denied.status))
+  // 409 + reason=stale-token：前端据此区分"没带令牌"和"令牌过期了，请刷新页面"
+  check('无令牌/旧令牌 → 409', denied.status === 409, String(denied.status))
+  check('409 带 stale-token 标记', denied.body && denied.body.reason === 'stale-token', JSON.stringify(denied.body))
   const headerToken = await callJson('/bili-live-api/room?roomId=6', { 'x-bili-live-token': token })
   check('令牌也可走请求头', headerToken.status === 200, String(headerToken.status))
   const badRoom = await callJson(t('/bili-live-api/room?roomId=abc'))
@@ -141,6 +143,27 @@ if (firstSegment) {
   const whole = await call(firstSegment)
   check('无 Range 也 200', whole.status === 200, String(whole.status))
   await whole.arrayBuffer()
+}
+
+console.log('令牌跨重启稳定（修复：重装插件后页面里的令牌必须还有效）')
+{
+  // 同一 DSH_HOME 下重新 apply 一次，模拟 Host 重启
+  let resource2
+  let inject2
+  const ctx2 = {
+    effect(factory) { return factory() },
+    on(event, listener) { if (event === 'webserver/index-inject') inject2 = listener; return () => {} },
+    webServer: { register(route) { resource2 = route.resource; return () => {} }, getOrigin: () => 'http://127.0.0.1:65020' },
+  }
+  await apply(ctx2)
+  const table2 = []
+  inject2(table2)
+  const token2 = table2.find((row) => row.kind === 'global' && row.name === '__DSH_BILI_LIVE__').value.token
+  check('重启后令牌不变', token2 === token, token2.slice(0, 8) + ' vs ' + token.slice(0, 8))
+  // 用"旧"令牌仍然能访问，这才是用户真正需要的行为
+  const res = await resource2(new Request(origin + '/bili-live-api/room?roomId=6&t=' + token))
+  check('旧令牌在重启后仍然有效', res.status === 200, String(res.status))
+  await res.json()
 }
 
 console.log('SSRF 白名单')

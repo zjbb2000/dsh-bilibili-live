@@ -30,6 +30,13 @@ window.__ModuleLoader__.load({
     }
 
     /** 带令牌的 API 调用。 */
+    /**
+     * 带令牌的 API 调用。
+     *
+     * 页面里注入的令牌在 Host 重启后会失效（理论上现在已落盘持久化，
+     * 但仍要处理"改了令牌文件"或"页面比 Host 更老"的情况）。
+     * 409 + reason=stale-token 就是那个信号 —— 把它翻译成用户能照做的动作。
+     */
     async function apiGet(path, params) {
       const { token, prefix } = config()
       const qs = new URLSearchParams(params || {})
@@ -39,6 +46,13 @@ window.__ModuleLoader__.load({
         const text = await res.text().catch(() => '')
         let parsed = null
         try { parsed = JSON.parse(text) } catch { /* 非 JSON 响应 */ }
+        if (res.status === 409 || (parsed && parsed.reason === 'stale-token')) {
+          return {
+            ok: false,
+            staleToken: true,
+            error: '插件刚被重新加载，当前页面的令牌已过期。请刷新页面（⌘R / Ctrl+R）后重试。',
+          }
+        }
         return parsed || { ok: false, error: 'HTTP ' + res.status + ' ' + text.slice(0, 120) }
       }
       return res.json().catch(() => ({ ok: false, error: '响应不是 JSON' }))
@@ -370,6 +384,11 @@ window.__ModuleLoader__.load({
           return
         }
         player.suppressEvents = false
+        if (data.staleToken) {
+          // 重试没有意义 —— 页面里那份令牌就是过期的，唯一出路是刷新页面
+          player.emit({ status: 'stale', error: data.error, retryable: false })
+          return
+        }
         player.emit({ status: 'error', error: data.error || '取流失败', retryable: true })
         return
       }
@@ -626,6 +645,7 @@ window.__ModuleLoader__.load({
         paused: '已暂停',
         reloading: '切换中…',
         offline: '未开播',
+        stale: '需要刷新页面',
         error: '出错',
       }[ui.status] || ui.status
 
@@ -698,6 +718,11 @@ window.__ModuleLoader__.load({
                 style: { ...S.btn, marginTop: 8 },
                 onClick: onRetry,
               }, '重新取流'),
+              // 令牌过期时重试没用：页面里那份令牌就是旧的，只能刷新
+              ui.status === 'stale' && h('button', {
+                style: { ...S.btn, marginTop: 8 },
+                onClick: () => { window.location.reload() },
+              }, '刷新页面'),
             )),
         ),
 
