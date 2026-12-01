@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Bilibili live",
+    "description": "A Bilibili live streaming panel docked to the right. Opens live rooms, renders realtime danmaku, and lets the agent read and summarize the stream. Docks by default, can be floated, dragged and resized."
+  }
+}

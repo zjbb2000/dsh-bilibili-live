@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Bilibili live">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#FB7299"/>
+  <rect x="14" y="22" width="36" height="24" rx="6" fill="#fff" opacity="0.95"/>
+  <path d="M27 29.5v9l8-4.5z" fill="#FB7299"/>
+  <path d="M22 17l4 5M42 17l-4 5" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+</svg>
