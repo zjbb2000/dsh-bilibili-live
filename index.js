@@ -1,19 +1,30 @@
 /**
- * dsh-bili-live · Host half
+ * dsh-bili-live · Host half — M1
  *
- * 设计修正（M0 实测）：
- *   installed bundle 的 client 半**没有** host.call / harness，
- *   但有完整浏览器能力（fetch / setTimeout 都可用）。
- *   因此 Client ↔ Host 走 HTTP：
- *     Host:  ctx.webServer.register({ kind:'prefix', path:'/bili-live-api', resource })
- *     Client: fetch('/bili-live-api/...')
+ * 职责：
+ *   1. 取流（app-room 优先 → web 兜底），如实回报实际 qn / codec / 封装；
+ *   2. HLS 清单重写：把分片地址换成经本机代理的地址；
+ *   3. Range 媒体代理：只放行 B 站域，按通道注入不同请求头；
+ *   4. 投放 hls.js：client-modules 的 ./assets/* 只认图片扩展名，.js 必然 404，故自建路由。
  *
- * M0 只注册一个健康检查路由，用于验证通路。
+ * M0 已实测并固定（见 dsh-bili-live-plan.md §1，勿重新论证）：
+ *   - installed bundle 的 client 半没有 host.call / harness → Client↔Host 只有 HTTP；
+ *   - package.json 必须导出 "./package.json"；
+ *   - 验证 client 是否加载只能查 slot occupants，curl 打 /plugins 是 401 假象。
  */
 
-const BROWSER_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 ' +
-  '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+import { createHash, randomBytes } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import {
+  QN_LABEL,
+  fetchRoomInfo,
+  fetchUpstream,
+  resolveStream,
+  rewriteManifest,
+} from './bili.js'
 
 export const name = 'dsh-bili-live'
 
@@ -21,16 +32,40 @@ export const name = 'dsh-bili-live'
 export const inject = ['webServer']
 
 const PREFIX = '/bili-live-api'
+const HERE = dirname(fileURLToPath(import.meta.url))
+const HLS_ASSET_PATH = join(HERE, 'assets', 'hls.min.js')
 
 /** 统一 JSON 响应。 */
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
   })
 }
 
+function b64u(input) {
+  return Buffer.from(input, 'utf8').toString('base64url')
+}
+
+function unb64u(input) {
+  return Buffer.from(String(input || ''), 'base64url').toString('utf8')
+}
+
+function badRoom(roomId) {
+  return !/^\d{1,12}$/.test(roomId)
+}
+
 export function apply(ctx) {
+  /**
+   * 每个进程一份一次性令牌：经 index injection 下发到页面（global 行）。
+   * 目的是不让本机其它进程把 /bili-live-api 当成带 B 站凭据的开放代理。
+   */
+  const token = randomBytes(16).toString('hex')
+
+  ctx.effect(() => ctx.on('webserver/index-inject', (table) => {
+    table.push({ kind: 'global', name: '__DSH_BILI_LIVE__', value: { token, prefix: PREFIX } })
+  }))
+
   ctx.effect(() =>
     ctx.webServer.register({
       kind: 'prefix',
@@ -38,31 +73,42 @@ export function apply(ctx) {
       resource: async (request) => {
         const url = new URL(request.url)
         const route = url.pathname.slice(PREFIX.length) || '/'
+        const given = url.searchParams.get('t') || request.headers.get('x-bili-live-token') || ''
 
-        // ── 健康检查 ──
+        // ── 健康检查：不校验令牌，便于排查（不返回任何凭据或流地址）──
         if (route === '/ping') {
-          return json({ ok: true, version: '0.1.0', at: Date.now() })
+          return json({ ok: true, version: '0.2.0', at: Date.now(), origin: originOf(ctx) })
+        }
+
+        // ── 令牌校验：其余路由一律要 ──
+        if (given !== token) return json({ ok: false, error: '令牌无效，请刷新页面' }, 403)
+
+        // ── hls.js：自建路由，理由见文件头注释 ──
+        if (route === '/asset/hls.min.js') {
+          try {
+            const bytes = await readFile(HLS_ASSET_PATH)
+            const etag = '"' + createHash('sha1').update(bytes).digest('hex').slice(0, 12) + '"'
+            if (request.headers.get('if-none-match') === etag) {
+              return new Response(null, { status: 304, headers: { etag } })
+            }
+            return new Response(bytes, {
+              headers: {
+                'content-type': 'text/javascript; charset=utf-8',
+                'cache-control': 'public, max-age=31536000, immutable',
+                etag,
+              },
+            })
+          } catch (e) {
+            return json({ ok: false, error: 'hls.js 未随包提供：' + String((e && e.message) || e) }, 500)
+          }
         }
 
         // ── 房间基础信息 ──
         if (route === '/room') {
           const roomId = (url.searchParams.get('roomId') || '').trim()
-          if (!/^\d+$/.test(roomId)) return json({ ok: false, error: '房间号必须是数字' }, 400)
+          if (badRoom(roomId)) return json({ ok: false, error: '房间号必须是数字' }, 400)
           try {
-            const res = await fetch(
-              'https://api.live.bilibili.com/room/v1/Room/get_info?room_id=' + roomId,
-              {
-                headers: {
-                  'User-Agent': BROWSER_UA,
-                  Referer: 'https://live.bilibili.com/',
-                },
-              },
-            )
-            const body = await res.json()
-            if (body.code !== 0) {
-              return json({ ok: false, error: body.message || 'code=' + body.code })
-            }
-            const d = body.data
+            const d = await fetchRoomInfo(roomId)
             return json({
               ok: true,
               room: {
@@ -81,8 +127,123 @@ export function apply(ctx) {
           }
         }
 
+        // ── 取流 ──
+        if (route === '/play-url') {
+          const roomId = (url.searchParams.get('roomId') || '').trim()
+          if (badRoom(roomId)) return json({ ok: false, error: '房间号必须是数字' }, 400)
+          const qn = Number(url.searchParams.get('qn') || 10000)
+          const codec = Number(url.searchParams.get('codec') || 0)
+          if (!Number.isFinite(qn) || qn <= 0) return json({ ok: false, error: 'qn 非法' }, 400)
+          if (![0, 1, 2].includes(codec)) return json({ ok: false, error: 'codec 只能是 0/1/2' }, 400)
+
+          let resolved
+          try {
+            resolved = await resolveStream(roomId, qn, codec)
+          } catch (e) {
+            return json({ ok: false, error: String((e && e.message) || e), notes: e.notes || [] }, 502)
+          }
+
+          const { stream, channel, notes } = resolved
+          const wrap = (target) =>
+            PREFIX + '/' + (stream.format === 'flv' ? 'media' : 'hls') +
+            '?u=' + b64u(target) + '&t=' + encodeURIComponent(token) + '&c=' + channel
+
+          return json({
+            ok: true,
+            stream: {
+              // 播放器只认代理地址：请求头与 Range 都由 Host 负责
+              url: stream.format === 'flv' ? wrap(stream.url) : wrap(stream.url),
+              protocol: stream.protocol,
+              format: stream.format,
+              codec: stream.codec,
+              // ★ 实际到手画质只认 current_qn；accept_qn 会谎报（实测请求 10000 被压到 250 仍列 10000）
+              qn: stream.currentQn,
+              qnLabel: QN_LABEL[stream.currentQn] || String(stream.currentQn),
+              acceptQn: stream.acceptQn,
+              acceptQnLabels: stream.acceptQn.map((v) => ({ qn: v, label: QN_LABEL[v] || String(v) })),
+              videoCodecs: stream.videoCodecs,
+              media: stream.media,
+              channel,
+              notes,
+            },
+          })
+        }
+
+        // ── HLS 清单代理（改写分片地址）──
+        if (route === '/hls') {
+          const channel = url.searchParams.get('c') === 'app' ? 'app' : 'web'
+          const target = decodeTarget(url.searchParams.get('u'))
+          if (target === null) return json({ ok: false, error: 'u 参数非法' }, 400)
+
+          try {
+            const upstream = await fetchUpstream(target, channel)
+            const text = await upstream.text()
+            const contentType = upstream.headers.get('content-type') || ''
+            const isPlaylist = text.startsWith('#EXTM3U') || contentType.includes('mpegurl')
+            if (!isPlaylist) {
+              // 不是清单就当二进制原样回，避免把分片当文本处理
+              return new Response(text, {
+                status: upstream.status,
+                headers: { 'content-type': contentType || 'application/octet-stream', 'cache-control': 'no-store' },
+              })
+            }
+            const body = rewriteManifest(text, upstream.url || target, (abs, kind) =>
+              PREFIX + '/' + kind + '?u=' + b64u(abs) + '&t=' + encodeURIComponent(token) + '&c=' + channel)
+            return new Response(body, {
+              headers: {
+                'content-type': 'application/vnd.apple.mpegurl',
+                'cache-control': 'no-store',
+                'access-control-allow-origin': '*',
+              },
+            })
+          } catch (e) {
+            return json({ ok: false, error: String((e && e.message) || e) }, 502)
+          }
+        }
+
+        // ── 媒体分片代理（Range 直通）──
+        if (route === '/media') {
+          const channel = url.searchParams.get('c') === 'app' ? 'app' : 'web'
+          const target = decodeTarget(url.searchParams.get('u'))
+          if (target === null) return json({ ok: false, error: 'u 参数非法' }, 400)
+
+          try {
+            const upstream = await fetchUpstream(target, channel, request.headers.get('range') || undefined)
+            const headers = { 'cache-control': 'no-store', 'access-control-allow-origin': '*' }
+            for (const header of ['content-type', 'content-length', 'content-range', 'etag', 'last-modified']) {
+              const value = upstream.headers.get(header)
+              if (value !== null) headers[header] = value
+            }
+            // 客户端 Range 原样传上游，回透三段头；上游没报就补上，hls.js 依赖它
+            if (!headers['accept-ranges']) headers['accept-ranges'] = 'bytes'
+            return new Response(upstream.body, { status: upstream.status, headers })
+          } catch (e) {
+            return json({ ok: false, error: String((e && e.message) || e) }, 502)
+          }
+        }
+
         return json({ ok: false, error: 'unknown route: ' + route }, 404)
       },
     }),
   )
+}
+
+function decodeTarget(raw) {
+  if (!raw) return null
+  let target
+  try {
+    target = unb64u(raw)
+    new URL(target)
+  } catch {
+    return null
+  }
+  return target
+}
+
+function originOf(ctx) {
+  try {
+    return ctx.webServer.getOrigin()
+  } catch {
+    return undefined
+  }
 }
