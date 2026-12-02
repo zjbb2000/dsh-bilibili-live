@@ -1171,78 +1171,60 @@ window.__ModuleLoader__.load({
       return id ? String(id) : ''
     }
 
-    function PlayerBody(props) {
-      const videoRef = React.useRef(null)
-      // ★ M4：每路一个 channel / 弹幕实例，用 useRef 持有（React 只持有，不渲染）。
-      //   模块级单例会让第二路直接覆盖第一路。
-      const channelRef = React.useRef(null)
-      if (channelRef.current === null) {
-        channelRef.current = { channel: createChannel(), dm: createDanmaku() }
-      }
-      const { channel, dm } = channelRef.current
+    // ─────────────── 多路：单元格 ───────────────
+    const MAX_CELLS = 9
+    const LAYOUT_CHOICES = [[1, '单路'], [2, '2 列'], [3, '3 列']]
+
+    /**
+     * 宫格的几何：几列几行。
+     *
+     * 抽成纯函数是为了离线自检 —— 这是宫格里唯一"算错了布局就乱"的部分：
+     *   - 1 格：单路全尺寸（cols=1, rows=1，容器走 flex 列布局）；
+     *   - 多格：按用户选的 `cols` 排，行数向上取整；
+     *   - 格数不足一列时（例如 2 格选 3 列），只给实际需要的列数，
+     *     不要把两个格子拉成两个大方块旁边空一格。
+     */
+    function gridMetrics(count, cols) {
+      const n = Math.max(1, count | 0)
+      const c = Math.max(1, Math.min(3, cols | 0))
+      if (n === 1) return { cols: 1, rows: 1, single: true }
+      const effectiveCols = Math.min(c, n)
+      return { cols: effectiveCols, rows: Math.ceil(n / effectiveCols), single: false }
+    }
+
+    /**
+     * 一路 = 一个格子：自己的 video + 弹幕层 + 输入框 + 控制。
+     *
+     * 关键约束：
+     *   - `cell` 对象（channel + dm）由父级 PlayerBody 持有并跨渲染稳定，
+     *     所以关掉再开不会丢，切停靠 / 切会话 keepMounted 时 hls 不重建；
+     *   - 这个组件**卸载**时（被关掉、或整个面板卸载）才真正停流；
+     *   - 不可见就停：父级传 `visible`，格子只管自己那一路。
+     */
+    function ChannelCell({ cell, visible, active, onActivate, onClose, login, onSendDanmaku }) {
+      const { channel, dm } = cell
       const { player } = channel
       const { danmaku } = dm
-
+      const videoRef = React.useRef(null)
+      const layerRef = React.useRef(null)
       const [ui, setUi] = React.useState(() => ({ ...INITIAL_UI, danmakuEnabled: danmaku.enabled }))
-      const tabInfo = useTabInfoSafe(props)
-      const navigation = tabInfo && tabInfo.tab && tabInfo.tab.navigation
-      const visible = tabInfo && tabInfo.tab ? tabInfo.tab.visible !== false : true
-
-      const initialRoom = navigationRoomId(navigation)
-      const [roomInput, setRoomInput] = React.useState(String(initialRoom))
+      const [roomInput, setRoomInput] = React.useState(cell.roomInput || '')
       const [inputError, setInputError] = React.useState('')
       const [qn, setQn] = React.useState(10000)
-      // 弹幕 canvas 的容器（React 渲染的空 div，只作为挂载点，内容归 canvas 管）
-      const layerRef = React.useRef(null)
-
-      // ── M3：登录态 / 扫码对话框 / 弹幕输入 ──
-      const [login, setLogin] = React.useState({ isLogin: false, uname: '', mid: '' })
-      const [loginDialog, setLoginDialog] = React.useState(null)
-        // null = 关闭；{png, qrcodeKey, status, error} = 打开
       const [dmInput, setDmInput] = React.useState('')
       const [dmSending, setDmSending] = React.useState(false)
       const [dmSendError, setDmSendError] = React.useState('')
-      const pollTimer = React.useRef(null)
 
-      React.useEffect(() => player.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [])
-      React.useEffect(() => danmaku.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [])
+      React.useEffect(() => player.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [player])
+      React.useEffect(() => danmaku.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [danmaku])
 
-      /** 挂载时查一次登录态（只读，失败就当未登录，不打扰用户）。 */
-      React.useEffect(() => {
-        let alive = true
-        apiGet('/auth/status').then((r) => {
-          if (alive && r && r.ok) setLogin({ isLogin: !!r.isLogin, uname: r.uname || '', mid: r.mid || '' })
-        }).catch(() => {})
-        return () => { alive = false }
-      }, [])
-
-      /**
-       * 「编码」下拉框显示的是**实际生效的编码**，不是用户点过的那个。
-       *
-       * 这里刻意不再用一份独立的 `codec` state 去镜像它 ——
-       * 之前那版是 `useEffect([ui.effectiveCodec])` 把值回写到本地 state，
-       * 但 `effectiveCodec` 的初始值就是 0（AVC），
-       * 用户选 HEVC → 探测失败想回写 0 → **依赖值没变，effect 不重跑** →
-       * 下拉框一直显示 HEVC，而底部状态栏显示 avc。截图里那个自相矛盾就是它。
-       *
-       * 现在只有一个真相来源：`ui.effectiveCodec`（来自 player）。
-       * 用户点了 HEVC 之后到 `play()` 回写之前，下拉框短暂显示 HEVC 是对的 ——
-       * 那正是"正在尝试"的状态；一旦探测结论出来就会被纠正。
-       */
       const codec = typeof ui.effectiveCodec === 'number' ? ui.effectiveCodec : 0
-
-      /**
-       * HEVC 选项是否可以选。
-       * `ui.hevcSupported === false` 是"这台机器确实不支持"的结论，
-       * 一旦得到，就不该再让人点一个注定的失败 —— 选项置灰并写明原因。
-       */
       const hevcOff = ui.hevcBlocked || ui.hevcSupported === false
 
-      // video 元素挂到这一路的 player 上；body 卸载时才销毁播放器
+      // video 元素挂到这一路的 player 上；卸载时才销毁播放器
       React.useEffect(() => {
         const video = videoRef.current
         player.video = video
-        // 状态由媒体元素驱动：真正的「出画面」只有 playing 事件能证明
         const onPlaying = () => { if (!player.suppressEvents) player.emit({ status: 'playing', error: null }) }
         const onWaiting = () => { if (!player.suppressEvents) player.emit({ status: 'buffering' }) }
         const onStalled = () => { if (!player.suppressEvents) player.emit({ status: 'buffering' }) }
@@ -1260,7 +1242,6 @@ window.__ModuleLoader__.load({
           video.addEventListener('waiting', onWaiting)
           video.addEventListener('stalled', onStalled)
           video.addEventListener('pause', onPause)
-          // 每路独立音量：挂上时就把这一路记着的音量写进去
           video.volume = player.volume
           video.addEventListener('volumechange', onVolumeChange)
         }
@@ -1277,28 +1258,19 @@ window.__ModuleLoader__.load({
           channel.stopPlayback()
           player.video = null
         }
-      }, [])
+      }, [player, dm, channel])
 
-      /**
-       * 弹幕层挂在 stage 上。
-       *
-       * canvas 是 DOM 元素而不是 React 渲染出来的 —— 每帧重绘不该过 React，
-       * 而且它必须**盖在 <video> 之上但完全不吃指针事件**（§6.1 类型一.1）。
-       * 开关按钮是另一个元素，它是唯一可点的那一块。
-       */
       React.useEffect(() => {
         dm.attachDanmaku(layerRef.current, videoRef.current)
         return () => dm.detachDanmaku()
-      }, [])
+      }, [dm])
 
       /**
-       * 面板被折叠 / 隐藏 / 切走时暂停播放。
-       * keepMounted 让 body 一直挂着，不主动暂停就会出现「看不见却在出声」。
+       * 不可见路暂停（省 CPU）。
        *
-       * M4 多路下这一条就是"不可见路暂停"：同一 pane 里只有选中的 tab 才
-       * `visible === true`（宿主契约："Docked bodies require expansion and selection"），
-       * 所以开 4 路时只有正在看的那一路在解码，其余自动暂停省 CPU。
-       * 浮窗里的路始终可见，不会被暂停。
+       * 多路下这一条按格生效：容器折叠 / 切会话时所有格子一起 `visible=false`；
+       * 宫格里某一路被"放大"时，其余格子也会收到 `visible=false`。
+       * 宿主契约："Docked bodies require expansion and selection"。
        */
       React.useEffect(() => {
         const video = player.video
@@ -1306,49 +1278,26 @@ window.__ModuleLoader__.load({
           if (video) {
             try { video.pause() } catch { /* 忽略 */ }
           }
-          // ★ 弹幕比视频更该停：它是一条永不结束的连接，
-          //   还要持续跑 rAF 重绘。看不见就没理由烧 CPU 和流量。
           dm.disconnectDanmaku()
           dm.stopLoop()
           return
         }
-        // 重新可见：如果还有在播的房间，把弹幕接回来
         if (player.roomId) dm.connectDanmaku(player.roomId)
       }, [visible, ui.status])
 
-      // 再次导航到同一房间时也能重开（revision 每次导航 +1）。
-      // openTab(KIND, { params: { roomId } }) 打开的 tab，首次渲染时 revision 已 ≥ 1
-      // （宿主契约："Incremented on every navigation"），所以首次起播也走这里，
-      // 不需要另一个只跑一次的 effect —— 两个 effect 会各发一次取流。
-      const revision = (navigation && navigation.revision) || 0
-      React.useEffect(() => {
-        if (revision === 0) return
-        const roomId = navigationRoomId(navigation)
-        if (!roomId) return
-        setRoomInput(String(roomId))
-        setInputError('')
-        dm.connectDanmaku(roomId)
-        void channel.play(roomId, player.qn, player.codec)
-        // 只在导航发生时触发
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, [revision])
-
       async function onStart() {
         const roomId = roomInput.trim()
-        // 输入校验只影响输入框本身，不动播放状态机 ——
-        // 否则正在播的画面会被一个"房间号非法"的遮罩盖住
         if (!/^\d{1,12}$/.test(roomId)) {
           setInputError('房间号必须是数字')
           return
         }
         setInputError('')
-        // 弹幕和视频是两条独立的通道：视频挂了弹幕还能看，反过来也一样
+        cell.roomInput = roomId
         danmaku.clear()
         dm.connectDanmaku(roomId)
         await channel.play(roomId, qn, codec)
       }
 
-      /** 停止：视频与弹幕一起停，否则画面没了弹幕还在飘。 */
       function onStop() {
         dm.disconnectDanmaku()
         danmaku.clear()
@@ -1364,7 +1313,6 @@ window.__ModuleLoader__.load({
       function onCodec(value) {
         const next = Number(value)
         if (next === 1 && hevcOff) {
-          // 已知不可用（本机不支持 / 本会话失败），直接说明，不发起注定失败的取流
           setInputError('')
           player.addNote(ui.hevcBlocked
             ? '本路 HEVC 解码失败过，请换一台设备或重开面板再试'
@@ -1373,22 +1321,13 @@ window.__ModuleLoader__.load({
         }
         if (next === codec) return
         if (player.roomId) {
-          // 有在播的流：play() 会把实际生效的编码回写进 ui.effectiveCodec
           void channel.play(player.roomId, qn, next)
           return
         }
-        // 还没起播：直接记到这一路的 player 上，下拉框立刻反映用户的选择
         player.codec = next
         player.emit({ effectiveCodec: next, note: null })
       }
 
-      /**
-       * 每路独立音量（M4）。
-       * `<video>` 元素天然隔离，这里只是把滑块的值写进这一路的 video 和 player。
-       * 原生控制条自带的音量也会改 video.volume，但不回写 player.volume ——
-       * 下次 play() 重新 attach 时会把 player.volume 写回去。
-       * 所以监听 video 的 volumechange 把用户在原生控制条上的调整也记下来。
-       */
       function onVolume(value) {
         const next = Math.min(1, Math.max(0, Number(value)))
         player.volume = next
@@ -1396,8 +1335,261 @@ window.__ModuleLoader__.load({
         player.emit({ volume: next })
       }
 
-      // ── M3：登录操作 ──
-      /** 关闭扫码对话框时清掉轮询定时器，别让它在后台一直跑。 */
+      /** 发弹幕走父级的（登录态在父级），发到这一路的房间。 */
+      async function onSend() {
+        const text = dmInput.trim()
+        if (!text) return
+        const roomId = player.roomId || roomInput.trim()
+        if (!/^\d{1,12}$/.test(roomId)) {
+          setDmSendError('请先输入数字房间号')
+          return
+        }
+        setDmSending(true)
+        setDmSendError('')
+        const r = await onSendDanmaku(roomId, text)
+        if (r && r.ok) setDmInput('')
+        else setDmSendError((r && r.error) || '发送失败')
+        setDmSending(false)
+      }
+
+      function onRetry() {
+        const roomId = player.roomId || roomInput.trim()
+        if (!/^\d{1,12}$/.test(roomId)) {
+          setInputError('房间号必须是数字')
+          return
+        }
+        void channel.play(roomId, qn, codec)
+      }
+
+      const statusText = STATUS_TEXT[ui.status] || ui.status
+      const playing = ui.status === 'playing' || ui.status === 'buffering' || ui.status === 'paused'
+      const blocking = !playing
+      const showChip = ui.status === 'buffering' || ui.status === 'reloading'
+
+      return h('div', {
+        // 整格可点：点一下就把它设为"当前路"（发弹幕 / 工具栏作用对象）
+        onClick: () => onActivate(cell.id),
+        style: {
+          display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, minHeight: 0,
+          padding: 4, boxSizing: 'border-box', position: 'relative',
+          border: active ? '1px solid var(--dsw-alias-brand-primary)' : '1px solid transparent',
+          borderRadius: 4,
+        },
+      },
+        // 工具行：房间号 / 播放 / 停止 / 关闭
+        h('div', { style: S.row },
+          h('input', {
+            style: inputError ? S.inputBad : { ...S.input, minWidth: 40, height: 24 },
+            value: roomInput,
+            placeholder: '房间号',
+            'aria-label': 'B 站直播间房间号',
+            onClick: (e) => e.stopPropagation(),
+            onChange: (e) => { setRoomInput(e.target.value); if (inputError) setInputError('') },
+            onKeyDown: (e) => { if (e.key === 'Enter') void onStart() },
+          }),
+          h('button', {
+            style: { ...S.btn, height: 24, padding: '0 8px' }, onClick: (e) => { e.stopPropagation(); onStart() },
+            disabled: ui.status === 'resolving',
+          }, ui.status === 'resolving' ? '取流中' : '播放'),
+          h('button', {
+            style: { ...S.btn, height: 24, padding: '0 6px' },
+            onClick: (e) => { e.stopPropagation(); onStop() },
+            disabled: ui.status === 'idle' && !player.roomId,
+          }, '停止'),
+          h('button', {
+            style: { ...S.btn, height: 24, padding: '0 6px' }, title: '关掉这一路',
+            onClick: (e) => { e.stopPropagation(); onClose(cell.id) },
+            'aria-label': '关掉这一路',
+          }, '×'),
+        ),
+        inputError && h('div', { style: S.err, role: 'alert' }, inputError),
+
+        // 画质 / 编码 / 音量
+        h('div', { style: { ...S.row, gap: 4 } },
+          h('select', {
+            style: { ...S.select, height: 24, flex: '1 1 auto', minWidth: 56 }, value: String(qn), 'aria-label': '画质',
+            onClick: (e) => e.stopPropagation(),
+            onChange: (e) => onQuality(e.target.value),
+          }, QN_CHOICES.map(([value, label]) =>
+            h('option', { key: value, value: String(value) }, label + ' ' + value))),
+          h('select', {
+            style: { ...S.select, height: 24, flex: '1 1 auto', minWidth: 48 }, value: String(codec), 'aria-label': '编码',
+            onClick: (e) => e.stopPropagation(),
+            onChange: (e) => onCodec(e.target.value),
+          },
+            h('option', { value: '0' }, 'AVC'),
+            h('option', { value: '1', disabled: hevcOff },
+              hevcOff ? (ui.hevcBlocked ? 'HEVC(已失败)' : 'HEVC(不支持)') : 'HEVC')),
+          h('input', {
+            type: 'range', min: 0, max: 1, step: 0.05,
+            value: String(typeof ui.volume === 'number' ? ui.volume : player.volume),
+            'aria-label': '这一路的音量', title: '这一路的音量',
+            onClick: (e) => e.stopPropagation(),
+            onChange: (e) => onVolume(e.target.value),
+            style: { width: 48, height: 20 },
+          }),
+        ),
+
+        // 画面
+        h('div', { style: { ...S.stage, minHeight: 80, flex: '1 1 auto' } },
+          h('video', {
+            ref: videoRef, style: S.video, controls: true, playsInline: true,
+            'aria-label': '直播间画面',
+            onClick: (e) => e.stopPropagation(),
+          }),
+          showChip && h('div', { style: S.chip }, statusText),
+          h('div', {
+            ref: layerRef,
+            style: { position: 'absolute', inset: 0, zIndex: 1, pointerEvents: 'none', overflow: 'hidden' },
+            'aria-hidden': 'true',
+          }),
+          danmakuToggle(ui, () => dm.setDanmakuEnabled(!ui.danmakuEnabled, player)),
+          blocking && h('div', { style: S.overlay },
+            h('div', { style: S.overlayCard },
+              h('div', null, statusText),
+              ui.error && h('div', { style: { marginTop: 6, color: '#ffb4b4' } }, String(ui.error)),
+              ui.status === 'error' && ui.retryable && h('button', {
+                style: { ...S.btn, marginTop: 8 },
+                onClick: (e) => { e.stopPropagation(); onRetry() },
+              }, '重新取流'),
+              ui.status === 'unauthenticated' && h('button', {
+                style: { ...S.btn, marginTop: 8 },
+                onClick: () => { window.location.reload() },
+              }, '刷新页面'),
+            )),
+        ),
+
+        // 标题 + 状态（压成两行，窄格里不占太多）。
+        // 空格子（没在播）不渲染这些行 —— 9 宫格时每格只有两百多像素高，
+        // 一排"未开始 / 弹幕 未开始 / 发弹幕…"会把画面挤到看不见。
+        (ui.room || player.roomId || (ui.status !== 'idle' && ui.status !== 'offline')) && h('div', null,
+          ui.room && ui.room.title && h('div', { style: S.title, title: ui.room.title },
+            (ui.room.live ? '● ' : '○ ') + ui.room.title),
+          h('div', { style: S.row, role: 'status', 'aria-live': 'polite' },
+            h('span', { style: S.meta }, statusText),
+            ui.stream && h('span', { style: S.meta },
+              ' · ' + ui.stream.qnLabel + '(' + ui.stream.qn + ')' +
+              ' · ' + ui.stream.codec.toUpperCase() +
+              (ui.stream.media ? ' · ' + ui.stream.media.width + '×' + ui.stream.media.height : '')),
+          ),
+          h('div', { style: S.row, 'aria-live': 'polite' },
+            h('span', { style: S.meta }, '弹幕'),
+            h('span', { style: danmakuStatusStyle(ui.danmakuStatus) }, danmakuStatusText(ui.danmakuStatus)),
+            ui.watched && h('span', { style: S.meta }, ' · ' + ui.watched),
+            ui.danmakuDetail && h('span', { style: S.meta }, ' · ' + ui.danmakuDetail),
+          ),
+          ui.note && h('div', { style: S.warn }, ui.note),
+        ),
+
+        // 发弹幕（登录后在格内发，发到这一路的房间）；同样只在有房间时出现
+        (player.roomId || login.isLogin) && h('div', { style: { ...S.row, gap: 4 } },
+          h('input', {
+            style: { ...S.input, flex: '1 1 auto', minWidth: 40, height: 24 },
+            value: dmInput,
+            placeholder: login.isLogin ? '发弹幕…（回车发送）' : '登录后可发弹幕',
+            'aria-label': '弹幕内容',
+            disabled: !login.isLogin || dmSending,
+            maxLength: 100,
+            onClick: (e) => e.stopPropagation(),
+            onChange: (e) => { setDmInput(e.target.value); if (dmSendError) setDmSendError('') },
+            onKeyDown: (e) => { if (e.key === 'Enter') void onSend() },
+          }),
+          h('button', {
+            style: { ...S.btnPrimary, flex: '0 0 auto', height: 24, padding: '0 8px' },
+            onClick: (e) => { e.stopPropagation(); onSend() },
+            disabled: !login.isLogin || dmSending || !dmInput.trim(),
+          }, dmSending ? '发送中' : '发送'),
+        ),
+        dmSendError && h('div', { style: S.err, role: 'alert' }, dmSendError),
+      )
+    }
+
+    /**
+     * 容器：一个 tab 里放 N 个格子（自定义宫格，最多 9 格）。
+     *
+     * 布局规则（用户 2026-12-02 定）：
+     *   - 只有 1 格：全尺寸，和 M3 的单路面板一样；
+     *   - 多格：`cols` 列的 grid，行高 = 容器高度 / 行数，窄栏自然折成竖排；
+     *   - 「+ 新开一路」加一格，最多 9；每格自己的「×」关掉它。
+     *   - 布局选择器：单路 / 2 列 / 3 列 —— 和格数解耦，用户可以 4 格摆成 2×2
+     *     或 1×4（选「单路」= 全部竖排）。
+     *
+     * 登录态放容器级（所有格子共享一个 B 站账号），发弹幕在格内发、发到该路的房间。
+     */
+    function PlayerBody(props) {
+      const tabInfo = useTabInfoSafe(props)
+      const navigation = tabInfo && tabInfo.tab && tabInfo.tab.navigation
+      const visible = tabInfo && tabInfo.tab ? tabInfo.tab.visible !== false : true
+
+      // ── 格子表：跨渲染稳定，关掉再开不丢 ──
+      const cellsRef = React.useRef(null)
+      if (cellsRef.current === null) {
+        const first = { id: 'c1', channel: createChannel(), dm: createDanmaku(), roomInput: '' }
+        cellsRef.current = { next: 2, list: [first] }
+      }
+      const store = cellsRef.current
+      const [cells, setCells] = React.useState(store.list)
+      const [cols, setCols] = React.useState(() => readLayoutPref())
+      const [activeId, setActiveId] = React.useState(store.list[0] ? store.list[0].id : '')
+
+      // ── M3：登录态 / 扫码对话框（容器级，所有格子共享）──
+      const [login, setLogin] = React.useState({ isLogin: false, uname: '', mid: '' })
+      const [loginDialog, setLoginDialog] = React.useState(null)
+      const pollTimer = React.useRef(null)
+
+      /** 挂载时查一次登录态（只读，失败就当未登录，不打扰用户）。 */
+      React.useEffect(() => {
+        let alive = true
+        apiGet('/auth/status').then((r) => {
+          if (alive && r && r.ok) setLogin({ isLogin: !!r.isLogin, uname: r.uname || '', mid: r.mid || '' })
+        }).catch(() => {})
+        return () => { alive = false }
+      }, [])
+
+      // 首次带房间号打开（openTab 的 params）→ 填进第一格
+      React.useEffect(() => {
+        const roomId = navigationRoomId(navigation)
+        if (!roomId) return
+        const first = cellsRef.current.list[0]
+        if (first && !first.roomInput) first.roomInput = roomId
+        // 只在首次拿到房间号时触发
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [])
+
+      function addCell() {
+        const s = cellsRef.current
+        if (s.list.length >= MAX_CELLS) return
+        const cell = { id: 'c' + s.next, channel: createChannel(), dm: createDanmaku(), roomInput: '' }
+        s.next += 1
+        s.list = [...s.list, cell]
+        setCells(s.list)
+        setActiveId(cell.id)
+        // 第一次加格子：如果用户从没改过布局，自动切到 2 列（并写进偏好），
+        // 省得他还要去点选择器。改过的话尊重用户的选择。
+        if (s.list.length === 2 && cols === 1 && readLayoutPref() === 1) onLayout(2)
+      }
+
+      function removeCell(id) {
+        const s = cellsRef.current
+        const next = s.list.filter((c) => c.id !== id)
+        // 至少留一格：全关掉等于关 tab，用 tab 自己的 ×
+        if (next.length === 0) return
+        // 被关的格子由 React 卸载 → 它的 cleanup effect 会停流、拆 canvas、断 SSE。
+        // 这里只需要把它从表里摘掉；不手动 destroy，避免和 effect 的清理双跑。
+        s.list = next
+        setCells(next)
+        if (activeId === id) setActiveId(next[0].id)
+        // 回到单路：布局选择器回到「单路」(1)，与全尺寸单路一致
+        if (next.length === 1 && cols !== 1) onLayout(1)
+      }
+
+      function onLayout(value) {
+        const next = Number(value)
+        setCols(next)
+        writeLayoutPref(next)
+      }
+
+      // ── M3：登录操作（容器级）──
       function stopPoll() {
         if (pollTimer.current !== null) {
           clearInterval(pollTimer.current)
@@ -1415,7 +1607,6 @@ window.__ModuleLoader__.load({
             return
           }
           setLoginDialog({ png: r.png, qrcodeKey: r.qrcodeKey, status: 'waiting', error: '' })
-          // 每 1.5 秒轮询一次（B站二维码 180s 有效）；用 ref 防止卸载后回调
           pollTimer.current = setInterval(async () => {
             const p = await apiGet('/auth/poll', { key: r.qrcodeKey }).catch(() => null)
             if (!p || !p.ok) return
@@ -1423,9 +1614,11 @@ window.__ModuleLoader__.load({
               stopPoll()
               setLogin({ isLogin: !!p.isLogin, uname: p.uname || '', mid: p.mid || '' })
               setLoginDialog(null)
-              // 登录态变了 → 重连弹幕（真实昵称），并重新取流（原画）
-              dm.disconnectDanmaku()
-              if (player.roomId) void channel.play(player.roomId, qn, codec)
+              // 登录态变了 → 所有在播的格子重连弹幕 + 重新取流（原画）
+              for (const c of cellsRef.current.list) {
+                c.dm.disconnectDanmaku()
+                if (c.channel.player.roomId) void c.channel.play(c.channel.player.roomId, 10000, c.channel.player.codec)
+              }
             } else if (p.status === 'expired') {
               stopPoll()
               setLoginDialog((d) => d && { ...d, status: 'expired', error: '二维码已过期，请重新打开' })
@@ -1442,231 +1635,88 @@ window.__ModuleLoader__.load({
         stopPoll()
         await apiGet('/auth/logout').catch(() => {})
         setLogin({ isLogin: false, uname: '', mid: '' })
-        dm.disconnectDanmaku()
-        if (player.roomId) void channel.play(player.roomId, qn, codec)
+        for (const c of cellsRef.current.list) {
+          c.dm.disconnectDanmaku()
+          if (c.channel.player.roomId) void c.channel.play(c.channel.player.roomId, 10000, c.channel.player.codec)
+        }
       }
 
-      // 卸载时清轮询
       React.useEffect(() => () => stopPoll(), [])
 
-      /** 发弹幕：一条独立通道，发完不清空视频状态。 */
-      async function onSendDanmaku() {
-        const text = dmInput.trim()
-        if (!text) return
-        const roomId = player.roomId || roomInput.trim()
-        if (!/^\d{1,12}$/.test(roomId)) {
-          setDmSendError('请先输入数字房间号')
-          return
-        }
-        setDmSending(true)
-        setDmSendError('')
+      /** 发弹幕：格子调它，发到各自房间；失败不清空草稿（§5.8）。 */
+      async function sendDanmaku(roomId, text) {
         try {
-          const r = await apiGet('/danmaku/send', { roomId, msg: text })
-          if (r && r.ok) {
-            setDmInput('')
-          } else {
-            // 失败不清空草稿（§5.8）
-            setDmSendError((r && r.error) || '发送失败')
-          }
+          return await apiGet('/danmaku/send', { roomId, msg: text })
         } catch (e) {
-          setDmSendError(String((e && e.message) || e))
-        } finally {
-          setDmSending(false)
+          return { ok: false, error: String((e && e.message) || e) }
         }
       }
 
-      /** 重试必须用输入框里那个（已校验的）房间号，而不是可能过时的 player.roomId */
-      function onRetry() {
-        const roomId = player.roomId || roomInput.trim()
-        if (!/^\d{1,12}$/.test(roomId)) {
-          setInputError('房间号必须是数字')
-          return
-        }
-        void channel.play(roomId, qn, codec)
-      }
-
-      const statusText = {
-        idle: '未开始',
-        resolving: '取流中…',
-        loading: '加载中…',
-        buffering: '缓冲中…',
-        playing: '播放中',
-        paused: '已暂停',
-        reloading: '切换中…',
-        offline: '未开播',
-        unauthenticated: '未通过登录校验',
-        error: '出错',
-      }[ui.status] || ui.status
-
-      const playing = ui.status === 'playing' || ui.status === 'buffering' || ui.status === 'paused'
-      // 缓冲 / 暂停时不能盖黑屏：那会挡住画面和原生控制条
-      const blocking = !playing
-      const showChip = ui.status === 'buffering' || ui.status === 'reloading'
+      const m = gridMetrics(cells.length, cols)
+      // 只有 1 格才是"全尺寸单路"；多格哪怕选「单路」(1 列) 也是竖排宫格，
+      // 每格平分高度 —— 否则用户选单路时第二格会消失。
+      const single = cells.length === 1
 
       return h('div', { style: S.root },
+        // ── 工具栏：布局 / 新开一路 / 登录 ──
         h('div', { style: S.row },
-          h('input', {
-            style: inputError ? S.inputBad : S.input,
-            value: roomInput,
-            placeholder: '房间号，例如 6',
-            'aria-label': 'B 站直播间房间号',
-            'aria-invalid': inputError ? 'true' : undefined,
-            onChange: (e) => { setRoomInput(e.target.value); if (inputError) setInputError('') },
-            onKeyDown: (e) => { if (e.key === 'Enter') void onStart() },
-          }),
-          h('button', {
-            style: S.btnPrimary, onClick: onStart,
-            disabled: ui.status === 'resolving',
-          }, ui.status === 'resolving' ? '取流中' : '播放'),
-          h('button', {
-            style: S.btn, onClick: onStop,
-            disabled: ui.status === 'idle' && !player.roomId,
-          }, '停止'),
-        ),
-
-        inputError && h('div', { style: S.err, role: 'alert' }, inputError),
-
-        // M3 布局：画质 / 编码 / 登录 合并成紧凑一行（原来画质、编码各占一行，
-        // 窄栏里贴边；加登录按钮前必须一起调）。用 flexWrap，窄栏自动折行。
-        // M4：这一行里再加音量滑块 —— 多路同开时每路要能独立调音。
-        h('div', { style: { ...S.row, gap: 4 } },
           h('select', {
-            style: { ...S.select, flex: '1 1 auto', minWidth: 72 }, value: String(qn), 'aria-label': '画质',
-            onChange: (e) => onQuality(e.target.value),
-          }, QN_CHOICES.map(([value, label]) =>
-            h('option', { key: value, value: String(value) }, label + ' ' + value))),
-
-          h('select', {
-            style: { ...S.select, flex: '1 1 auto', minWidth: 72 }, value: String(codec), 'aria-label': '编码',
-            onChange: (e) => onCodec(e.target.value),
-          },
-            h('option', { value: '0' }, 'AVC'),
-            h('option', { value: '1', disabled: hevcOff },
-              hevcOff
-                ? (ui.hevcBlocked ? 'HEVC(已失败)' : 'HEVC(不支持)')
-                : 'HEVC'),
-          ),
-
-          // 每路独立音量（M4）
-          h('label', {
-            title: '这一路的音量',
-            style: { display: 'inline-flex', alignItems: 'center', gap: 4, flex: '0 0 auto', color: 'var(--dsw-alias-label-secondary)', fontSize: 11 },
-          },
-            '音量',
-            h('input', {
-              type: 'range', min: 0, max: 1, step: 0.05,
-              value: String(typeof ui.volume === 'number' ? ui.volume : player.volume),
-              'aria-label': '这一路的音量',
-              onChange: (e) => onVolume(e.target.value),
-              style: { width: 64, height: 22 },
-            }),
-          ),
-
+            style: S.select, value: String(cols), 'aria-label': '宫格布局',
+            onChange: (e) => onLayout(e.target.value),
+          }, LAYOUT_CHOICES.map(([value, label]) =>
+            h('option', { key: value, value: String(value) }, label))),
+          h('button', {
+            style: S.btnPrimary, onClick: addCell,
+            disabled: cells.length >= MAX_CELLS,
+            title: cells.length >= MAX_CELLS ? '最多 9 路' : '再开一路，同时监控',
+          }, '+ 新开一路'),
+          h('span', { style: S.meta }, cells.length + ' / ' + MAX_CELLS + ' 路'),
+          h('span', { style: { flex: '1 1 auto' } }),
           login.isLogin
             ? h('button', {
-                style: { ...S.btn, height: 28, flex: '0 0 auto', padding: '0 8px' },
+                style: { ...S.btn, padding: '0 8px' },
                 onClick: onLogout,
                 title: '已登录：' + login.uname + '，点击退出',
               }, login.uname ? login.uname.slice(0, 6) : '已登录')
             : h('button', {
-                style: { ...S.btnPrimary, height: 28, flex: '0 0 auto', padding: '0 8px' },
+                style: { ...S.btnPrimary, padding: '0 8px' },
                 onClick: onLogin,
                 title: '扫码登录后可看原画、发弹幕',
               }, '登录'),
         ),
 
-        // 标题：让人确认自己看的是哪个房间
-        ui.room && ui.room.title && h('div', { style: S.title, title: ui.room.title },
-          (ui.room.live ? '● ' : '○ ') + ui.room.title),
-
-        h('div', { style: S.stage },
-          h('video', {
-            ref: videoRef,
-            style: S.video,
-            controls: true,
-            playsInline: true,
-            'aria-label': '直播间画面',
-          }),
-          showChip && h('div', { style: S.chip }, statusText),
-          // 弹幕层容器：position:absolute; inset:0；canvas 由 attachDanmaku 塞进来。
-          // 放在 video 之后 → 天然盖在画面上；pointerEvents:none → 吃不到控制条。
-          h('div', {
-            ref: layerRef,
-            style: {
-              position: 'absolute', inset: 0, zIndex: 1,
-              pointerEvents: 'none', overflow: 'hidden',
-            },
-            'aria-hidden': 'true',
-          }),
-          // 读 ui.danmakuEnabled（React state），不直接读单例 ——
-          // 见 danmakuToggle 里那段注释
-          danmakuToggle(ui, () => dm.setDanmakuEnabled(!ui.danmakuEnabled, player)),
-          blocking && h('div', { style: S.overlay },
-            h('div', { style: S.overlayCard },
-              h('div', null, statusText),
-              // 这行字压在视频黑底 + 半透明黑罩之上，属于画面内容而不是面板 chrome：
-              // 用主题 error token 在亮色主题下会是深红，压在黑底上读不清。
-              ui.error && h('div', { style: { marginTop: 6, color: '#ffb4b4' } }, String(ui.error)),
-              ui.status === 'error' && ui.retryable && h('button', {
-                style: { ...S.btn, marginTop: 8 },
-                onClick: onRetry,
-              }, '重新取流'),
-              // 令牌过期时重试没用：页面里那份令牌就是旧的，只能刷新
-              ui.status === 'unauthenticated' && h('button', {
-                style: { ...S.btn, marginTop: 8 },
-                onClick: () => { window.location.reload() },
-              }, '刷新页面'),
-            )),
+        // ── 宫格 ──
+        // 单路：全尺寸；多路：grid，行高按容器可用高度均分。
+        // 用 flex:1 的容器 + grid 的 1fr 让高度自然分配，而不是写死像素。
+        h('div', {
+          style: single
+            ? { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column' }
+            : {
+                flex: '1 1 auto', minHeight: 0,
+                display: 'grid',
+                gridTemplateColumns: 'repeat(' + m.cols + ', minmax(0, 1fr))',
+                gridTemplateRows: 'repeat(' + m.rows + ', minmax(0, 1fr))',
+                gap: 6,
+              },
+        },
+          cells.map((cell) => h(ChannelCell, {
+            key: cell.id, cell, login,
+            visible: visible,
+            active: cell.id === activeId,
+            onActivate: setActiveId,
+            onClose: removeCell,
+            onSendDanmaku: sendDanmaku,
+          })),
         ),
 
-        // ── M3：弹幕输入栏（登录后才可发；未登录给出明确提示）──
-        h('div', { style: { ...S.row, gap: 4 } },
-          h('input', {
-            style: { ...S.input, flex: '1 1 auto', minWidth: 80 },
-            value: dmInput,
-            placeholder: login.isLogin ? '说点什么…（回车发送）' : '登录后可发弹幕',
-            'aria-label': '弹幕内容',
-            disabled: !login.isLogin || dmSending,
-            maxLength: 100,
-            onChange: (e) => { setDmInput(e.target.value); if (dmSendError) setDmSendError('') },
-            onKeyDown: (e) => { if (e.key === 'Enter') void onSendDanmaku() },
-          }),
-          h('button', {
-            style: { ...S.btnPrimary, flex: '0 0 auto', padding: '0 10px' },
-            onClick: onSendDanmaku,
-            disabled: !login.isLogin || dmSending || !dmInput.trim(),
-          }, dmSending ? '发送中' : '发送'),
-        ),
-        dmSendError && h('div', { style: S.err, role: 'alert' }, dmSendError),
-
-        ui.status === 'idle' && !ui.room && h('div', { style: S.empty },
+        cells.length === 1 && !cells[0].roomInput && h('div', { style: S.empty },
           '输入 B 站直播间房间号（例如 6），然后点「播放」。',
           h('br'),
           '未登录时最高只能取到 250（超清），原画需要登录。',
           h('br'),
-          '点上方「+ 新开一路」可以再开一个房间同时监控。'),
+          '点上方「+ 新开一路」可以在同一个面板里再开一路，最多 9 路。'),
 
-        h('div', { style: S.row, role: 'status', 'aria-live': 'polite' },
-          h('span', { style: S.meta }, statusText),
-          ui.stream && h('span', { style: S.meta },
-            ' · ' + ui.stream.codec.toUpperCase() +
-            ' · ' + ui.stream.format +
-            ' · ' + ui.stream.qnLabel + '(' + ui.stream.qn + ')' +
-            ' · ' + ui.stream.channel +
-            (ui.stream.media ? ' · ' + ui.stream.media.width + '×' + ui.stream.media.height : '')),
-        ),
-
-        // 弹幕状态单独一行：它和视频是两条通道，混在一行会互相淹没
-        h('div', { style: S.row, 'aria-live': 'polite' },
-          h('span', { style: S.meta }, '弹幕'),
-          h('span', { style: danmakuStatusStyle(ui.danmakuStatus) }, danmakuStatusText(ui.danmakuStatus)),
-          ui.watched && h('span', { style: S.meta }, ' · ' + ui.watched),
-          ui.danmakuDetail && h('span', { style: S.meta }, ' · ' + ui.danmakuDetail),
-        ),
-
-        ui.note && h('div', { style: S.warn }, ui.note),
-
-        // ── M3：扫码登录对话框（覆盖整个面板，点遮罩或关闭按钮退出）──
+        // ── M3：扫码登录对话框 ──
         loginDialog && h('div', {
           style: {
             position: 'absolute', inset: 0, zIndex: 10,
@@ -1705,6 +1755,30 @@ window.__ModuleLoader__.load({
           ),
         ),
       )
+    }
+
+    const STATUS_TEXT = {
+      idle: '未开始',
+      resolving: '取流中…',
+      loading: '加载中…',
+      buffering: '缓冲中…',
+      playing: '播放中',
+      paused: '已暂停',
+      reloading: '切换中…',
+      offline: '未开播',
+      unauthenticated: '未通过登录校验',
+      error: '出错',
+    }
+
+    const LAYOUT_KEY = 'dsh-bili-live.grid-cols'
+    function readLayoutPref() {
+      const s = store()
+      const raw = s ? Number(s.getItem(LAYOUT_KEY)) : NaN
+      return raw === 2 || raw === 3 ? raw : 1
+    }
+    function writeLayoutPref(value) {
+      const s = store()
+      if (s !== null) s.setItem(LAYOUT_KEY, String(value))
     }
 
 
@@ -1770,10 +1844,9 @@ window.__ModuleLoader__.load({
     /**
      * 标题条。
      *
-     * M4 多路：同一个 pane 里可能同时开着几个「B站直播」tab，光看 tab 名分不出
-     * 哪路是哪个房间。这里读导航参数里的 roomId 附在标题后面
-     * （标题 slot 和 body 一样拿得到 useTabInfo，§1.5）。
-     * 拿不到 useTabInfo 时退回纯标题，不 crash。
+     * M4 返工后多路是同一个 tab 内的宫格，不再有"多个同名 tab"的问题，
+     * 标题回到纯文本。保留 useTabInfoSafe 是为了以后 M5 Agent 工具
+     * `openTab(KIND, { params: { roomId } })` 时能把房间号显示出来。
      */
     function TitleChip(props) {
       let label = 'B站直播'
@@ -1873,47 +1946,19 @@ window.__ModuleLoader__.load({
      * 现在只认**当前挂载会话**（`right.mounted`）的记录：
      *   - mounted 还没就绪（undefined）→ 旧布局更不能算数，视为没开过；
      *   - 有 mounted → 只匹配该 sessionId 的行。
-     */
-    /**
-     * 当前会话里本插件开着几路。
      *
-     * 只认**当前挂载会话**（`right.mounted`）的记录：
-     *   - mounted 还没就绪（undefined）→ 旧布局更不能算数，视为 0 路；
-     *   - 有 mounted → 只数该 sessionId 的行。
-     *
-     * M4 多路：这里返回数量而不是布尔，"是否自动打开"与"关掉时是否剩别的路"
-     * 两个判断都从它来 —— 同一个事实只有一个真相来源。
+     * M4 多路是在**同一个 tab 内**做宫格（不是每路一个 tab），所以这里
+     * 的语义仍然是 M3 的"有没有本插件的 tab"，一个会话最多一个。
      */
-    function countOpenTabs(right) {
+    function hasOpenTab(right) {
       const source = right && right.openTabs
-      if (!source || typeof source.getSnapshot !== 'function') return 0
+      if (!source || typeof source.getSnapshot !== 'function') return false
       const mounted = right.mounted && typeof right.mounted.getSnapshot === 'function'
         ? right.mounted.getSnapshot() : undefined
       // 没有当前会话时，openTabs 里全可能是旧布局残留，绝不能据此抑制自动打开
-      if (mounted === undefined) return 0
-      return source.getSnapshot().filter((row) => row.kind === KIND && row.sessionId === mounted).length
+      if (mounted === undefined) return false
+      return source.getSnapshot().some((row) => row.kind === KIND && row.sessionId === mounted)
     }
-
-    /**
-     * 当前会话里是否已经有本插件的 tab（含浮窗、其它 pane、多路）。
-     *
-     * ★ 重启后「入口在、面板空白」的根因（2026-12-01 第二次排查）：
-     * 宿主的 `right.openTabs` 来自 SidebarTabInventory，它构造时就把
-     * **localStorage 里所有会话**的旧布局读进快照（源码注释原话：
-     * "Read saved layouts once before the root service is published"、
-     * "open tab metadata across saved and adopted Sessions"）。
-     * 之前只按 `row.kind === KIND` 判断 —— 重启后上次运行遗留的旧会话记录
-     * 还在表里，于是误判"已经开着"，自动打开被跳过，而当前会话其实没有
-     * tab，右侧栏就是一片空白。
-     *
-     * M4 语义（用户 2026-12-02 定）：**至少有一路就算开着**，不再追加空面板。
-     */
-    function hasOpenTab(right) {
-      return countOpenTabs(right) > 0
-    }
-
-    /** apply() 把 sidebarRight 存进来给 NewChannelButton 用（它拿不到 ctx）。 */
-    const serviceCache = { right: null }
 
     return {
       // ★ 冷启动回归（重启 DSH 后右侧栏入口消失）：
@@ -1933,43 +1978,37 @@ window.__ModuleLoader__.load({
        * 的部分 —— 它必须在离线自检里能被驱动，而不是靠人眼看弹幕有没有重叠。
        *
        * M4：`danmaku` 单例没了，换成 `createDanmaku()` —— 自检用两个实例
-       * 互相推弹幕来钉"多路隔离"。
+       * 互相推弹幕来钉"多路隔离"。宫格的增删逻辑抽成纯函数
+       * （gridCells / gridMetrics），也能离线驱动。
        */
       __test__: {
         laneAvailable, danmakuColor, tickerEntry, DANMAKU, readEnabledPref, writeEnabledPref,
         createDanmaku, createChannel, navigationRoomId, hasOpenTab,
+        gridMetrics, MAX_CELLS, LAYOUT_CHOICES, readLayoutPref, writeLayoutPref,
       },
       apply(ctx) {
-        // NewChannelButton 拿不到 ctx，把控制器存给它；fiber 卸载时清掉
-        serviceCache.right = ctx.get('sidebarRight') || null
-        ctx.effect(() => () => { serviceCache.right = null })
-
         // ── 1. 注册 tab 类型 ──
         //
         // guide 条目是关键：没有它，用户关掉 tab 之后在 UI 里**没有任何入口**
         // 能把它叫回来（guide 页只列出注册了 guide 的类型）。
         // 宿主的 browser / files / terminal / plan 都注册了。
         //
-        // ★ M4：`multiple: true` —— 宿主 tab-registry.ts 的定义原文：
-        //   "Each open by kind creates independent content; omission keeps one
-        //    page per kind in each pane."
-        // 不加它，同一 pane 里第二次 openTab(KIND) 会被去重成"聚焦已有 tab"，
-        // 第二路永远开不出来。加了之后每次 openTab 的 contentId 都是
-        // `sidebar://bili-live/<uuid>`，各路是真正独立的 tab。
+        // M4 多路是在**同一个 tab 内**做宫格（最多 9 格），**不**加 `multiple: true`：
+        // 加了会让每次 openTab 都开一个新 tab，和 guide 入口重复
+        // （第一版 M4 就是这么做的，用户明确否决，返工 2026-12-02）。
         const tabs = ctx.get('sidebarRightTabs')
         if (tabs) {
           ctx.effect(() => tabs.register({
             id: TAB_ID,
             kind: KIND,
             priority: 'extension',
-            multiple: true,
             keepMounted: true,
             title: () => 'B站直播',
             guide: [{
               id: 'open',
               order: 40,
               title: () => 'B站直播',
-              description: () => '打开 B 站直播间面板（可同时开多路）',
+              description: () => '打开 B 站直播间面板（面板内可同时开多路）',
             }],
           }))
         } else {
@@ -1984,9 +2023,6 @@ window.__ModuleLoader__.load({
           ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: TAB_ID }, TitleChip)))
 
         // ── 3. 记住"用户主动关掉了"，避免之后每次加载又抢回来 ──
-        //
-        // M4 多路下的语义：用户关掉**最后一路**时才算"用户主动关了"。
-        // 关掉其中一路、还剩别的路，不置位 —— 否则下次刷新剩余那路会被抑制。
         ctx.effect(() => {
           const right = ctx.get('sidebarRight')
           if (!right || typeof right.registerCloseHandler !== 'function') return () => {}
@@ -1995,12 +2031,7 @@ window.__ModuleLoader__.load({
           // 尚未完全清理；用 try/catch 兜住，别让一个已经存在的处理器把
           // 整个插件 fiber 拖进 FAILED（那会连带 slot 注册一起消失）。
           try {
-            return right.registerCloseHandler(KIND, () => {
-              // close handler 在 tab 被移除**之前**调用，此刻快照里还包含它自己；
-              // 只剩它自己（≤1）= 关掉后一路不剩 → 才算用户主动关了整个面板。
-              const remaining = countOpenTabs(right)
-              if (remaining <= 1) markClosed()
-            })
+            return right.registerCloseHandler(KIND, () => { markClosed() })
           } catch (e) {
             console.warn('[dsh-bili-live] registerCloseHandler 已存在，跳过：' + (e && e.message))
             return () => {}
@@ -2008,14 +2039,11 @@ window.__ModuleLoader__.load({
         })
 
         // ── 4. 需要时自动停靠打开（等 seats 就绪）──
-        //
-        // 多路语义（用户 2026-12-02 定）：**当前会话至少有一路就不开新的**。
-        // 一路都没有、且用户没主动关过，才自动开第一路。这样刷新 / 重启后
-        // 布局恢复出来的几路不会被再追加一个空面板。
         ctx.effect(() => {
           const timer = setTimeout(() => {
             const right = ctx.get('sidebarRight')
             if (!right) return
+            // 已经开着（布局恢复出来的）就别再开一次
             if (hasOpenTab(right)) return
             // 用户主动关过的话，尊重它 —— 但 guide 卡片随时能叫回来
             if (closedByUser()) return
@@ -2028,80 +2056,7 @@ window.__ModuleLoader__.load({
           }, 500)
           return () => clearTimeout(timer)
         })
-
-        // ── 5. M4：「+ 新开一路」入口 ──
-        //
-        // 放在 shell.overlay（frame-wide 悬浮层）：一个固定在右下角的小按钮，
-        // 点一下就 openTab(KIND) 开一个新的空白路（multiple:true 保证不去重）。
-        // 不做成 dialog / 不塞进每个 tab 的工具栏 —— 塞进 tab 里会每路一个，
-        // 用户在 4 个面板里看到 4 个"+"，而它们干的是同一件事。
-        //
-        // ★ shell.overlay 是 **list** slot：注册用 `id`（与其它 15 个宿主/插件
-        //   entry 一致），不是 keyed slot 的 `key`。slot 契约原文："The layer
-        //   itself is click-through — entries opt back into pointer events"，
-        //   按钮自己是 <button>，天然 opt back in。
-        ctx.effect(() => ctx.slots.inject('shell.overlay', () =>
-          ctx.slots.register({ name: 'shell.overlay', id: 'dsh-bili-live.new-channel', order: 90 }, NewChannelButton)))
       },
-    }
-
-    /**
-     * 当前会话里本插件开着几路 —— **响应式**版本，给 React 组件用。
-     *
-     * `right.openTabs` 是宿主的 ObservableSnapshot（getSnapshot + subscribe），
-     * 正好是 useSyncExternalStore 要的形状。用计数字符串而不是数字，
-     * 因为 getSnapshot 每次必须返回同一个引用（数字相等但 [] 不相等）。
-     */
-    function useOpenChannelCount() {
-      const right = serviceCache.right
-      const source = right && right.openTabs
-      const mounted = right && right.mounted
-      const subscribe = (cb) => {
-        if (!source || typeof source.subscribe !== 'function') return () => {}
-        const un1 = source.subscribe(cb)
-        const un2 = mounted && typeof mounted.subscribe === 'function' ? mounted.subscribe(cb) : () => {}
-        return () => { if (typeof un1 === 'function') un1(); un2() }
-      }
-      const getSnapshot = () => String(countOpenTabs(right))
-      return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
-    }
-
-    /**
-     * 「+ 新开一路」按钮。
-     *
-     * 它自己绝对定位在右下角，不参与 overlay 的布局（宿主 overlay 是 frame-wide
-     * 的 list slot，各 entry 自管位置）。
-     *
-     * 只在当前会话**已有至少一路**时显示，且随开/关实时变化（useSyncExternalStore
-     * 订阅宿主的 openTabs）：一路都没有时自动打开 / guide 卡片已经能开第一路，
-     * 再放个"+"反而让人困惑，而且那个固定位置的按钮会一直压在聊天区右下角。
-     */
-    function NewChannelButton() {
-      const count = useOpenChannelCount()
-      const right = serviceCache.right
-      if (!right || count === '0') return null
-      const openNew = () => {
-        try {
-          right.openTab(KIND)
-          markReopened()
-        } catch (e) {
-          console.warn('[dsh-bili-live] 新开一路失败：' + (e && e.message))
-        }
-      }
-      return h('button', {
-        style: {
-          position: 'fixed', right: 16, bottom: 16, zIndex: 50,
-          height: 30, padding: '0 12px', borderRadius: 999, cursor: 'pointer',
-          border: '1px solid var(--dsw-alias-brand-primary)',
-          background: 'var(--dsw-alias-bg-layer-2)',
-          color: 'var(--dsw-alias-brand-primary)',
-          font: '12px/1 system-ui, -apple-system, sans-serif',
-          boxShadow: '0 2px 8px rgba(0,0,0,.25)',
-        },
-        onClick: openNew,
-        title: '再开一个直播间，同时监控（可拖成浮窗或分栏）',
-        'aria-label': '新开一路直播间',
-      }, '+ 新开一路')
     }
   },
 })
