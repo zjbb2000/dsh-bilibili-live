@@ -2035,8 +2035,13 @@ window.__ModuleLoader__.load({
         // 点一下就 openTab(KIND) 开一个新的空白路（multiple:true 保证不去重）。
         // 不做成 dialog / 不塞进每个 tab 的工具栏 —— 塞进 tab 里会每路一个，
         // 用户在 4 个面板里看到 4 个"+"，而它们干的是同一件事。
+        //
+        // ★ shell.overlay 是 **list** slot：注册用 `id`（与其它 15 个宿主/插件
+        //   entry 一致），不是 keyed slot 的 `key`。slot 契约原文："The layer
+        //   itself is click-through — entries opt back into pointer events"，
+        //   按钮自己是 <button>，天然 opt back in。
         ctx.effect(() => ctx.slots.inject('shell.overlay', () =>
-          ctx.slots.register({ name: 'shell.overlay', key: 'dsh-bili-live.new-channel' }, NewChannelButton)))
+          ctx.slots.register({ name: 'shell.overlay', id: 'dsh-bili-live.new-channel', order: 90 }, NewChannelButton)))
       },
     }
 

@@ -55,6 +55,8 @@ const fakeReact = {
   useCallback: (fn) => fn,
   useContext: () => null,
   createContext: () => ({ Provider: () => null }),
+  // M4：NewChannelButton 用它订阅宿主 openTabs；自检不渲染组件，补个桩防 factory 期报错
+  useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
 }
 
 // client.js 是浏览器产物，直接求值即可（它只调用 __ModuleLoader__.load）
@@ -145,8 +147,12 @@ check('注册了 title', titleReg !== undefined)
 check('body 的 key 等于 definition.id', bodyReg && bodyReg.key === def.id, bodyReg && bodyReg.key)
 check('title 的 key 等于 definition.id', titleReg && titleReg.key === def.id, titleReg && titleReg.key)
 // M4：「+ 新开一路」入口挂在 shell.overlay
+// ★ shell.overlay 是 list slot：注册用 id，不是 keyed slot 的 key
+//   （宿主 15 个 shipped entry 全是 { name, id, order? }）
 const overlayReg = log.slotRegistrations.find((r) => r.name === 'shell.overlay')
-check('M4 注册了 shell.overlay 的新开一路按钮', overlayReg !== undefined && overlayReg.key === 'dsh-bili-live.new-channel')
+check('M4 注册了 shell.overlay 的新开一路按钮（list slot 用 id）',
+  overlayReg !== undefined && overlayReg.id === 'dsh-bili-live.new-channel' && overlayReg.key === undefined,
+  JSON.stringify(overlayReg && { id: overlayReg.id, key: overlayReg.key }))
 
 // ★「面板一片空白」回归点：body 必须挂在本地 ErrorBoundary 后面，
 // 否则任何渲染错误冒泡到宿主 SlotErrorBoundary 都会被 abdicate 成空白 deadCell。
