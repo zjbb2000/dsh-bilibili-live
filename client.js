@@ -168,12 +168,6 @@ window.__ModuleLoader__.load({
       meta: { color: 'var(--dsw-alias-label-secondary)', fontSize: 11 },
       warn: { color: 'var(--dsw-alias-state-warn-primary)', fontSize: 11, lineHeight: 1.5 },
       err: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 11, lineHeight: 1.5 },
-      empty: {
-        padding: '10px 12px', borderRadius: 6, textAlign: 'center',
-        background: 'var(--dsw-alias-bg-layer-2)',
-        border: '1px solid var(--dsw-alias-border-l1)',
-        color: 'var(--dsw-alias-label-secondary)', fontSize: 11, lineHeight: 1.6,
-      },
     }
 
     const QN_CHOICES = [[10000, '原画'], [400, '蓝光'], [250, '超清'], [150, '高清'], [80, '流畅']]
@@ -1381,6 +1375,11 @@ window.__ModuleLoader__.load({
         onClick: () => onActivate(cell.id),
         style: {
           display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, minHeight: 0,
+          // ★ flex:'1 1 auto' 必须写：单路时父容器是 flex column 且只有一个子项，
+          //   不写这行格子只按内容高度撑（flex:0 1 auto），画面永远差一截 ——
+          //   就是用户 2026-12-02 截图里"默认单窗口没占满、下面空一块"。
+          //   多路时父容器是 grid，这条不生效（由 1fr 行高决定），无害。
+          flex: '1 1 auto',
           padding: 3, boxSizing: 'border-box', position: 'relative',
           overflow: 'hidden',   // ★ 多宫格时任何溢出都裁在格内，不会压到相邻格子
           border: active ? '1px solid var(--dsw-alias-brand-primary)' : '1px solid var(--dsw-alias-border-l1)',
@@ -1443,7 +1442,19 @@ window.__ModuleLoader__.load({
           // 阻塞态遮罩（取流中 / 出错 / 未开播）
           blocking && h('div', { style: S.overlay },
             h('div', { style: S.overlayCard },
-              h('div', { style: { fontSize: 12 } }, statusText),
+              // 空格子（还没有房间号、也没在播）：这里就是引导语应该待的地方 ——
+              // 居中在画面里、不吃指针事件，不会像浮层那样压住工具行和画质按钮
+              // （用户 2026-12-02 截图反馈"默认单窗口前端展示错乱"）。
+              ui.status === 'idle' && !hasRoom
+                ? h('div', { style: { lineHeight: 1.7, maxWidth: 320 } },
+                    h('div', { style: { fontSize: 13, marginBottom: 4 } }, '输入房间号开始观看'),
+                    h('div', { style: { fontSize: 11, opacity: 0.8 } },
+                      '例如 6，然后点「播放」。'),
+                    h('div', { style: { fontSize: 11, opacity: 0.8, marginTop: 4 } },
+                      '未登录最高 250（超清），原画需要登录。'),
+                    h('div', { style: { fontSize: 11, opacity: 0.8, marginTop: 4 } },
+                      '点上方「+ 新开一路」可同时看多路，最多 9 路。'))
+                : h('div', { style: { fontSize: 12 } }, statusText),
               ui.error && h('div', { style: { marginTop: 6, color: '#ffb4b4', fontSize: 11 } }, String(ui.error)),
               ui.status === 'error' && ui.retryable && h('button', {
                 style: { ...S.btn, marginTop: 8, height: 24 },
@@ -1823,16 +1834,8 @@ window.__ModuleLoader__.load({
           })),
         ),
 
-        // 空提示：**不占 flex 行**，浮在宫格区上方 —— 占行会把单路画面挤矮
-        // （用户 2026-12-02："默认单播放器大小被压缩"）。pointerEvents:none 不挡画面。
-        cells.length === 1 && !cells[0].roomInput && h('div', {
-          style: { ...S.empty, position: 'absolute', left: 8, right: 8, top: 48, zIndex: 5, pointerEvents: 'none', opacity: 0.92 },
-        },
-          '输入 B 站直播间房间号（例如 6），然后点「播放」。',
-          h('br'),
-          '未登录时最高只能取到 250（超清），原画需要登录。',
-          h('br'),
-          '点上方「+ 新开一路」可以在同一个面板里再开一路，最多 9 路。'),
+        // 空态引导已经放进格子的遮罩里（见 ChannelCell 的 blocking 分支）——
+        // 这里不再有绝对定位的浮层：它曾压住工具行和画质按钮（用户 2026-12-02 截图）。
 
         // ── M3：扫码登录对话框 ──
         loginDialog && h('div', {

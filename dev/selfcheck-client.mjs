@@ -518,8 +518,17 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
     !/root: \{[\s\S]{0,700}?overflowY: 'auto'/.test(source))
   check('工具栏不折行（S.toolbar flexWrap:nowrap），不吃画面高度',
     /toolbar: \{[^}]*flexWrap: 'nowrap'/.test(source) && /── 工具栏：布局 \/ 新开一路 \/ 编码 \/ 登录 ──\s*\n\s*h\('div', \{ style: S\.toolbar \}/.test(source))
-  check('空提示浮在宫格区上（absolute），不占 flex 行',
-    /空提示：\*\*不占 flex 行\*\*[\s\S]{0,300}position: 'absolute', left: 8, right: 8, top: 48/.test(source))
+  // ★「默认单窗口展示错乱」回归点（用户 2026-12-02 截图）：
+  //   曾经有一个 position:absolute; top:48 的空态浮层，压在工具行和画质按钮上。
+  //   正确做法是把引导语放进格子自己的遮罩（S.overlay，居中、pointerEvents:none）。
+  check('不得有空态浮层（会压住工具行和画质按钮）',
+    !/position: 'absolute', left: 8, right: 8, top: 48/.test(source) && !/S\.empty/.test(source))
+  check('空态引导在格子遮罩里（status idle && !hasRoom）',
+    /ui\.status === 'idle' && !hasRoom[\s\S]{0,300}输入房间号开始观看/.test(source))
+  // ★ 单路占满的另一半：格子根节点必须 flex:'1 1 auto'。父容器 flex column 里
+  //   不写这行，格子只按内容高度撑，画面永远差一截（用户 2026-12-02 截图）。
+  check('格子根节点 flex:1 1 auto（单路才占满高度）',
+    /flex: '1 1 auto',\s*\n?\s*padding: 3, boxSizing: 'border-box'/.test(source))
   check('宫格容器单路/多路都 overflow:hidden',
     /display: 'flex', flexDirection: 'column', overflow: 'hidden' \}/.test(source) && /minHeight: 0, overflow: 'hidden',\s*\n\s*display: 'grid'/.test(source))
   check('画面 minHeight:0（占满格子剩下高度）', /S\.stage, minHeight: 0, flex: '1 1 auto'/.test(source))
