@@ -62,20 +62,9 @@ window.__ModuleLoader__.load({
       return res.json().catch(() => ({ ok: false, error: '响应不是 JSON' }))
     }
 
-    /** POST JSON 到 Host（发弹幕用）。鉴权同样靠会话 cookie。 */
-    async function apiPost(path, body) {
-      const { prefix } = config()
-      const res = await fetch(prefix + path, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify(body || {}),
-      })
-      if (!res.ok) {
-        return res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }))
-      }
-      return res.json().catch(() => ({ ok: false, error: '响应不是 JSON' }))
-    }
+    // 注意：宿主 webServer 的 resource 路由只接受 GET/HEAD，其它方法在到达
+    // handler 之前就被拒为 405（dsh-host-webserver/src/index.ts:501）。
+    // 所以发弹幕也用 GET + query string，msg 由 URLSearchParams 正确编码。
 
     // ── 样式：只用宿主主题 token，跟随明暗切换 ──
     const S = {
@@ -1386,7 +1375,7 @@ window.__ModuleLoader__.load({
         setDmSending(true)
         setDmSendError('')
         try {
-          const r = await apiPost('/danmaku/send?roomId=' + roomId, { msg: text })
+          const r = await apiGet('/danmaku/send', { roomId, msg: text })
           if (r && r.ok) {
             setDmInput('')
           } else {

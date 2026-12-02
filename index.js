@@ -303,15 +303,15 @@ export async function apply(ctx) {
         }
 
         // ── M3：发弹幕 ──
+        // 用 GET + query：宿主 webServer 的 resource 路由只接受 GET/HEAD，
+        // POST 会在到达 handler 前被拒为 405（已实测，见 dsh-host-webserver/src/index.ts:501）。
         if (route === '/danmaku/send') {
           const roomId = (url.searchParams.get('roomId') || '').trim()
           if (badRoom(roomId)) return json({ ok: false, error: '房间号必须是数字' }, 400)
-          // POST body 用 JSON：{ msg }
-          const body = await request.json().catch(() => ({}))
-          const msg = String((body && body.msg) || '').slice(0, 100)
+          const msg = String(url.searchParams.get('msg') || '').slice(0, 100)
           const cred = await readBiliCred()
           try {
-            const result = await sendLiveDanmaku(roomId, msg, cred, { rnd: body && body.rnd })
+            const result = await sendLiveDanmaku(roomId, msg, cred)
             return json(result, result.ok ? 200 : 400)
           } catch (e) {
             return json({ ok: false, error: String((e && e.message) || e) }, 502)

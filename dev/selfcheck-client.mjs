@@ -326,7 +326,8 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
     /disconnectDanmaku\(\)[\s\S]{0,120}void play\(player\.roomId/.test(source))
   // 发弹幕
   check('有弹幕输入栏', /aria-label': '弹幕内容'/.test(source))
-  check('发弹幕走 /danmaku/send', /apiPost\('\/danmaku\/send/.test(source))
+  check('发弹幕走 GET /danmaku/send（宿主路由拒绝 POST 405）',
+    /apiGet\('\/danmaku\/send'/.test(source) && !/apiPost/.test(source))
   check('未登录时禁用弹幕输入栏', /disabled: !login\.isLogin/.test(source))
   check('发弹幕失败不清空草稿（§5.8）',
     /失败不清空草稿/.test(source) && !/setDmInput\(''\)[\s\S]{0,80}catch/.test(source))

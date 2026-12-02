@@ -286,13 +286,10 @@ console.log('M3：登录凭据与发弹幕路由（不依赖真实网络）')
     status.status === 200 && status.body.isLogin === false, JSON.stringify(status.body))
 
   // 未登录发弹幕：先检查凭据，不该发起网络请求
-  const sendRes = await resource(new Request(origin + '/bili-live-api/danmaku/send?roomId=6', {
-    method: 'POST', headers: { ...AUTH, 'content-type': 'application/json' },
-    body: JSON.stringify({ msg: '测试' }),
-  }))
-  const denied = { status: sendRes.status, body: await sendRes.json() }
-  check('未登录发弹幕被拒', denied.status === 400 && denied.body.ok === false,
-    JSON.stringify(denied.body))
+  // 宿主只接受 GET/HEAD：用 GET + query（405 是之前 POST 的真实 bug）
+  const sendRes = await callJson('/bili-live-api/danmaku/send?roomId=6&msg=' + encodeURIComponent('测试'))
+  check('未登录发弹幕被拒', sendRes.status === 400 && sendRes.body.ok === false,
+    JSON.stringify(sendRes.body))
 
   // 凭据写入契约：kind=grant，payload 带三个登录 cookie，不进 config/localStorage
   await fakeCredentials.modifyRecord('bili-live/session', async () => ({
