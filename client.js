@@ -69,16 +69,21 @@ window.__ModuleLoader__.load({
     // ── 样式：只用宿主主题 token，跟随明暗切换 ──
     const S = {
       root: {
-        display: 'flex', flexDirection: 'column', gap: 8,
+        display: 'flex', flexDirection: 'column', gap: 6,
         position: 'relative', // M3：登录对话框用它做绝对定位锚点
-        padding: 10, height: '100%', boxSizing: 'border-box',
+        padding: 8, height: '100%', boxSizing: 'border-box',
         font: '12px/1.5 system-ui, -apple-system, sans-serif',
         color: 'var(--dsw-alias-label-primary)',
         background: 'var(--dsw-alias-bg-layer-1)',
-        // 浮窗被拉小时整列可滚，状态和错误文案不会被裁掉
-        overflowY: 'auto',
+        // ★ 必须 hidden 而不是 auto：flex 列只有在容器高度**确定**时才会把剩余
+        //   空间分给 flex:1 的子项。overflowY:'auto' 让容器可以"长高"，子项就
+        //   只会长到 minHeight，单路画面看起来像被压扁了一截（用户 2026-12-02）。
+        //   浮窗拉小时每格自己 overflow:hidden 裁掉溢出，错误文案压在画面里，不会被裁没。
+        overflow: 'hidden',
       },
       row: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' },
+      // 工具栏：不折行（折行会吃掉画面高度），窄到放不下就横向滚
+      toolbar: { display: 'flex', gap: 6, alignItems: 'center', flex: '0 0 auto', flexWrap: 'nowrap', overflowX: 'auto', overflowY: 'hidden' },
       input: {
         flex: 1, minWidth: 64, height: 28, boxSizing: 'border-box',
         padding: '0 8px', borderRadius: 4,
@@ -1758,7 +1763,7 @@ window.__ModuleLoader__.load({
 
       return h('div', { style: S.root },
         // ── 工具栏：布局 / 新开一路 / 编码 / 登录 ──
-        h('div', { style: S.row },
+        h('div', { style: S.toolbar },
           h('select', {
             style: { ...S.select, height: 26 }, value: String(cols), 'aria-label': '宫格布局',
             onChange: (e) => onLayout(e.target.value),
@@ -1798,9 +1803,9 @@ window.__ModuleLoader__.load({
         // 用 flex:1 的容器 + grid 的 1fr 让高度自然分配，而不是写死像素。
         h('div', {
           style: single
-            ? { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column' }
+            ? { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }
             : {
-                flex: '1 1 auto', minHeight: 0,
+                flex: '1 1 auto', minHeight: 0, overflow: 'hidden',
                 display: 'grid',
                 gridTemplateColumns: 'repeat(' + m.cols + ', minmax(0, 1fr))',
                 gridTemplateRows: 'repeat(' + m.rows + ', minmax(0, 1fr))',
@@ -1818,7 +1823,11 @@ window.__ModuleLoader__.load({
           })),
         ),
 
-        cells.length === 1 && !cells[0].roomInput && h('div', { style: S.empty },
+        // 空提示：**不占 flex 行**，浮在宫格区上方 —— 占行会把单路画面挤矮
+        // （用户 2026-12-02："默认单播放器大小被压缩"）。pointerEvents:none 不挡画面。
+        cells.length === 1 && !cells[0].roomInput && h('div', {
+          style: { ...S.empty, position: 'absolute', left: 8, right: 8, top: 48, zIndex: 5, pointerEvents: 'none', opacity: 0.92 },
+        },
           '输入 B 站直播间房间号（例如 6），然后点「播放」。',
           h('br'),
           '未登录时最高只能取到 250（超清），原画需要登录。',

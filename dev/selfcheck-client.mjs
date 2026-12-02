@@ -510,6 +510,18 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
   check('画质菜单显示实际到手档位（stream.qn），请求与实际不一致时标 ⚠',
     /const shownQn = ui\.stream \? ui\.stream\.qn : qn/.test(source) && /\(limited \? '⚠ ' : ''\)/.test(source))
   check('格子 overflow:hidden（溢出裁在格内，不压相邻格子）', /overflow: 'hidden',\s*\/\/ ★ 多宫格/.test(source))
+  // ★ 「默认单播放器被压缩」回归点（用户 2026-12-02）：
+  //   root 用 overflowY:'auto' 时 flex 列可以"长高"，flex:1 的子项只长到 minHeight，
+  //   画面看起来被压扁。必须 hidden，容器高度确定才会把剩余空间分下去。
+  check('root 是 overflow:hidden（不是 auto）—— 否则 flex:1 的画面只长到 minHeight',
+    /root: \{[\s\S]{0,700}?overflow: 'hidden',[\s\S]{0,40}\},/.test(source) &&
+    !/root: \{[\s\S]{0,700}?overflowY: 'auto'/.test(source))
+  check('工具栏不折行（S.toolbar flexWrap:nowrap），不吃画面高度',
+    /toolbar: \{[^}]*flexWrap: 'nowrap'/.test(source) && /── 工具栏：布局 \/ 新开一路 \/ 编码 \/ 登录 ──\s*\n\s*h\('div', \{ style: S\.toolbar \}/.test(source))
+  check('空提示浮在宫格区上（absolute），不占 flex 行',
+    /空提示：\*\*不占 flex 行\*\*[\s\S]{0,300}position: 'absolute', left: 8, right: 8, top: 48/.test(source))
+  check('宫格容器单路/多路都 overflow:hidden',
+    /display: 'flex', flexDirection: 'column', overflow: 'hidden' \}/.test(source) && /minHeight: 0, overflow: 'hidden',\s*\n\s*display: 'grid'/.test(source))
   check('画面 minHeight:0（占满格子剩下高度）', /S\.stage, minHeight: 0, flex: '1 1 auto'/.test(source))
   check('底部信息条浮在画面内部（absolute），不占布局', /底部信息条（浮在画面内部/.test(source) && /position: 'absolute', left: 0, right: 0, bottom: 40, zIndex: 2/.test(source))
   check('底部条给原生控制条留出 40px', /bottom: 40, zIndex: 2/.test(source))
