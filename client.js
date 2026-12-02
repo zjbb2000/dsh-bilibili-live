@@ -62,10 +62,26 @@ window.__ModuleLoader__.load({
       return res.json().catch(() => ({ ok: false, error: '响应不是 JSON' }))
     }
 
+    /** POST JSON 到 Host（发弹幕用）。鉴权同样靠会话 cookie。 */
+    async function apiPost(path, body) {
+      const { prefix } = config()
+      const res = await fetch(prefix + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(body || {}),
+      })
+      if (!res.ok) {
+        return res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }))
+      }
+      return res.json().catch(() => ({ ok: false, error: '响应不是 JSON' }))
+    }
+
     // ── 样式：只用宿主主题 token，跟随明暗切换 ──
     const S = {
       root: {
         display: 'flex', flexDirection: 'column', gap: 8,
+        position: 'relative', // M3：登录对话框用它做绝对定位锚点
         padding: 10, height: '100%', boxSizing: 'border-box',
         font: '12px/1.5 system-ui, -apple-system, sans-serif',
         color: 'var(--dsw-alias-label-primary)',
@@ -1129,8 +1145,26 @@ window.__ModuleLoader__.load({
       // 弹幕 canvas 的容器（React 渲染的空 div，只作为挂载点，内容归 canvas.js 管）
       const layerRef = React.useRef(null)
 
+      // ── M3：登录态 / 扫码对话框 / 弹幕输入 ──
+      const [login, setLogin] = React.useState({ isLogin: false, uname: '', mid: '' })
+      const [loginDialog, setLoginDialog] = React.useState(null)
+        // null = 关闭；{png, qrcodeKey, status, error} = 打开
+      const [dmInput, setDmInput] = React.useState('')
+      const [dmSending, setDmSending] = React.useState(false)
+      const [dmSendError, setDmSendError] = React.useState('')
+      const pollTimer = React.useRef(null)
+
       React.useEffect(() => player.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [])
       React.useEffect(() => danmaku.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [])
+
+      /** 挂载时查一次登录态（只读，失败就当未登录，不打扰用户）。 */
+      React.useEffect(() => {
+        let alive = true
+        apiGet('/auth/status').then((r) => {
+          if (alive && r && r.ok) setLogin({ isLogin: !!r.isLogin, uname: r.uname || '', mid: r.mid || '' })
+        }).catch(() => {})
+        return () => { alive = false }
+      }, [])
 
       /**
        * 「编码」下拉框显示的是**实际生效的编码**，不是用户点过的那个。
@@ -1287,6 +1321,85 @@ window.__ModuleLoader__.load({
         void play(roomId, qn, codec)
       }
 
+      // ── M3：登录操作 ──
+      /** 关闭扫码对话框时清掉轮询定时器，别让它在后台一直跑。 */
+      function stopPoll() {
+        if (pollTimer.current !== null) {
+          clearInterval(pollTimer.current)
+          pollTimer.current = null
+        }
+      }
+
+      async function onLogin() {
+        stopPoll()
+        setLoginDialog({ png: '', qrcodeKey: '', status: 'loading', error: '' })
+        try {
+          const r = await apiGet('/auth/qrcode')
+          if (!r || !r.ok) {
+            setLoginDialog({ png: '', qrcodeKey: '', status: 'error', error: (r && r.error) || '生成二维码失败' })
+            return
+          }
+          setLoginDialog({ png: r.png, qrcodeKey: r.qrcodeKey, status: 'waiting', error: '' })
+          // 每 1.5 秒轮询一次（B站二维码 180s 有效）；用 ref 防止卸载后回调
+          pollTimer.current = setInterval(async () => {
+            const p = await apiGet('/auth/poll', { key: r.qrcodeKey }).catch(() => null)
+            if (!p || !p.ok) return
+            if (p.status === 'success') {
+              stopPoll()
+              setLogin({ isLogin: !!p.isLogin, uname: p.uname || '', mid: p.mid || '' })
+              setLoginDialog(null)
+              // 登录态变了 → 重连弹幕（真实昵称），并重新取流（原画）
+              disconnectDanmaku()
+              if (player.roomId) void play(player.roomId, qn, codec)
+            } else if (p.status === 'expired') {
+              stopPoll()
+              setLoginDialog((d) => d && { ...d, status: 'expired', error: '二维码已过期，请重新打开' })
+            } else if (p.status === 'scanned') {
+              setLoginDialog((d) => d && { ...d, status: 'scanned' })
+            }
+          }, 1500)
+        } catch (e) {
+          setLoginDialog({ png: '', qrcodeKey: '', status: 'error', error: String((e && e.message) || e) })
+        }
+      }
+
+      async function onLogout() {
+        stopPoll()
+        await apiGet('/auth/logout').catch(() => {})
+        setLogin({ isLogin: false, uname: '', mid: '' })
+        disconnectDanmaku()
+        if (player.roomId) void play(player.roomId, qn, codec)
+      }
+
+      // 卸载时清轮询
+      React.useEffect(() => () => stopPoll(), [])
+
+      /** 发弹幕：一条独立通道，发完不清空视频状态。 */
+      async function onSendDanmaku() {
+        const text = dmInput.trim()
+        if (!text) return
+        const roomId = player.roomId || roomInput.trim()
+        if (!/^\d{1,12}$/.test(roomId)) {
+          setDmSendError('请先输入数字房间号')
+          return
+        }
+        setDmSending(true)
+        setDmSendError('')
+        try {
+          const r = await apiPost('/danmaku/send?roomId=' + roomId, { msg: text })
+          if (r && r.ok) {
+            setDmInput('')
+          } else {
+            // 失败不清空草稿（§5.8）
+            setDmSendError((r && r.error) || '发送失败')
+          }
+        } catch (e) {
+          setDmSendError(String((e && e.message) || e))
+        } finally {
+          setDmSending(false)
+        }
+      }
+
       const statusText = {
         idle: '未开始',
         resolving: '取流中…',
@@ -1328,25 +1441,37 @@ window.__ModuleLoader__.load({
 
         inputError && h('div', { style: S.err, role: 'alert' }, inputError),
 
-        h('div', { style: S.row },
-          h('span', { style: S.meta }, '画质'),
+        // M3 布局：画质 / 编码 / 登录 合并成紧凑一行（原来画质、编码各占一行，
+        // 窄栏里贴边；加登录按钮前必须一起调）。用 flexWrap，窄栏自动折行。
+        h('div', { style: { ...S.row, gap: 4 } },
           h('select', {
-            style: S.select, value: String(qn), 'aria-label': '画质',
+            style: { ...S.select, flex: '1 1 auto', minWidth: 72 }, value: String(qn), 'aria-label': '画质',
             onChange: (e) => onQuality(e.target.value),
           }, QN_CHOICES.map(([value, label]) =>
             h('option', { key: value, value: String(value) }, label + ' ' + value))),
 
-          h('span', { style: S.meta }, '编码'),
           h('select', {
-            style: S.select, value: String(codec), 'aria-label': '编码',
+            style: { ...S.select, flex: '1 1 auto', minWidth: 72 }, value: String(codec), 'aria-label': '编码',
             onChange: (e) => onCodec(e.target.value),
           },
-            h('option', { value: '0' }, 'AVC（全平台）'),
+            h('option', { value: '0' }, 'AVC'),
             h('option', { value: '1', disabled: hevcOff },
-              // 探测结论出来后就不再写"探测后可用"了 —— 那会让人以为选了就能用
               hevcOff
-                ? (ui.hevcBlocked ? 'HEVC（本会话已失败）' : 'HEVC（本机不支持）')
-                : 'HEVC（探测后可用）')),
+                ? (ui.hevcBlocked ? 'HEVC(已失败)' : 'HEVC(不支持)')
+                : 'HEVC'),
+          ),
+
+          login.isLogin
+            ? h('button', {
+                style: { ...S.btn, height: 28, flex: '0 0 auto', padding: '0 8px' },
+                onClick: onLogout,
+                title: '已登录：' + login.uname + '，点击退出',
+              }, login.uname ? login.uname.slice(0, 6) : '已登录')
+            : h('button', {
+                style: { ...S.btnPrimary, height: 28, flex: '0 0 auto', padding: '0 8px' },
+                onClick: onLogin,
+                title: '扫码登录后可看原画、发弹幕',
+              }, '登录'),
         ),
 
         // 标题：让人确认自己看的是哪个房间
@@ -1393,6 +1518,26 @@ window.__ModuleLoader__.load({
             )),
         ),
 
+        // ── M3：弹幕输入栏（登录后才可发；未登录给出明确提示）──
+        h('div', { style: { ...S.row, gap: 4 } },
+          h('input', {
+            style: { ...S.input, flex: '1 1 auto', minWidth: 80 },
+            value: dmInput,
+            placeholder: login.isLogin ? '说点什么…（回车发送）' : '登录后可发弹幕',
+            'aria-label': '弹幕内容',
+            disabled: !login.isLogin || dmSending,
+            maxLength: 100,
+            onChange: (e) => { setDmInput(e.target.value); if (dmSendError) setDmSendError('') },
+            onKeyDown: (e) => { if (e.key === 'Enter') void onSendDanmaku() },
+          }),
+          h('button', {
+            style: { ...S.btnPrimary, flex: '0 0 auto', padding: '0 10px' },
+            onClick: onSendDanmaku,
+            disabled: !login.isLogin || dmSending || !dmInput.trim(),
+          }, dmSending ? '发送中' : '发送'),
+        ),
+        dmSendError && h('div', { style: S.err, role: 'alert' }, dmSendError),
+
         ui.status === 'idle' && !ui.room && h('div', { style: S.empty },
           '输入 B 站直播间房间号（例如 6），然后点「播放」。',
           h('br'),
@@ -1417,6 +1562,45 @@ window.__ModuleLoader__.load({
         ),
 
         ui.note && h('div', { style: S.warn }, ui.note),
+
+        // ── M3：扫码登录对话框（覆盖整个面板，点遮罩或关闭按钮退出）──
+        loginDialog && h('div', {
+          style: {
+            position: 'absolute', inset: 0, zIndex: 10,
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            background: 'rgba(0,0,0,.6)', padding: 12,
+          },
+          onClick: () => { stopPoll(); setLoginDialog(null) },
+        },
+          h('div', {
+            style: {
+              maxWidth: 280, width: '100%', padding: 16, borderRadius: 8,
+              background: 'var(--dsw-alias-bg-layer-2)',
+              border: '1px solid var(--dsw-alias-border-l2)',
+              color: 'var(--dsw-alias-label-primary)',
+              textAlign: 'center', pointerEvents: 'auto',
+            },
+            onClick: (e) => { if (e && e.stopPropagation) e.stopPropagation() },
+          },
+            h('div', { style: { ...S.title, marginBottom: 10, fontSize: 13 } }, '扫码登录 B 站'),
+            loginDialog.status === 'loading'
+              ? h('div', { style: S.meta }, '正在生成二维码…')
+              : h('img', {
+                  src: loginDialog.png, alt: '登录二维码',
+                  style: { width: 200, height: 200, imageRendering: 'pixelated' },
+                }),
+            h('div', { style: { ...S.meta, marginTop: 8 } },
+              loginDialog.status === 'waiting' ? '请用 B 站 App 扫码'
+                : loginDialog.status === 'scanned' ? '已扫描，请在手机上确认'
+                : loginDialog.status === 'expired' ? '二维码已过期'
+                : loginDialog.status === 'error' ? '生成失败' : ''),
+            loginDialog.error && h('div', { style: { ...S.err, marginTop: 6 } }, loginDialog.error),
+            h('button', {
+              style: { ...S.btn, marginTop: 12 },
+              onClick: () => { stopPoll(); setLoginDialog(null) },
+            }, '关闭'),
+          ),
+        ),
       )
     }
 

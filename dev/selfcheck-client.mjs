@@ -312,6 +312,30 @@ console.log('弹幕层：静态契约（§6.1 类型一.1 那个「点不到暂�
     /resizeObserver\.observe\(layer\)/.test(source) && !/resizeObserver\.observe\(stage\)/.test(source))
 }
 
+console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
+{
+  const source = readFileSync(CLIENT, 'utf8')
+  // 登录
+  check('挂载时查登录态', /apiGet\('\/auth\/status'\)/.test(source))
+  check('有扫码登录入口', /onClick: onLogin/.test(source))
+  check('有退出登录入口', /onClick: onLogout/.test(source))
+  check('登录轮询 /auth/poll', /apiGet\('\/auth\/poll'/.test(source))
+  check('登录二维码用 <img> 显示 data URL', /loginDialog\.png/.test(source) && /alt: '登录二维码'/.test(source))
+  check('卸载时清轮询定时器', /React\.useEffect\(\(\) => \(\) => stopPoll\(\)/.test(source))
+  check('登录成功后重连弹幕 + 重新取流',
+    /disconnectDanmaku\(\)[\s\S]{0,120}void play\(player\.roomId/.test(source))
+  // 发弹幕
+  check('有弹幕输入栏', /aria-label': '弹幕内容'/.test(source))
+  check('发弹幕走 /danmaku/send', /apiPost\('\/danmaku\/send/.test(source))
+  check('未登录时禁用弹幕输入栏', /disabled: !login\.isLogin/.test(source))
+  check('发弹幕失败不清空草稿（§5.8）',
+    /失败不清空草稿/.test(source) && !/setDmInput\(''\)[\s\S]{0,80}catch/.test(source))
+  // 布局：画质/编码/登录同一行
+  check('画质/编码/登录合并成一行（布局调整）',
+    /M3 布局：画质 \/ 编码 \/ 登录 合并成紧凑一行/.test(source))
+  check('登录对话框有主题色与遮罩', /loginDialog && h\('div'/.test(source) && /background: 'rgba\(0,0,0,\.6\)'/.test(source))
+}
+
 console.log('自动打开策略')
 // 场景 A：从没关过 → 应该自动打开
 storage.clear()

@@ -315,6 +315,48 @@ console.log('卸载时释放全部上游连接')
   check('dispose 之后订阅会明确报错', threw)
 }
 
+console.log('M3：登录身份切换（真实昵称需要 uid + cookie）')
+{
+  connections.length = 0
+  const hub = makeHub()
+  check('默认未登录 uid=0', hub.uid === 0, String(hub.uid))
+  check('默认未登录 cookie 为空', hub.credCookie() === '', hub.credCookie())
+
+  const received = []
+  hub.subscribe('200', (event, data) => { if (event === 'danmaku') received.push(data) })
+  await tick(20)
+  check('先连上一条上游', connections.length === 1, String(connections.length))
+  const first = connections[0]
+  first.authOk()
+
+  // 登录：设置凭据 + uid → 必须断旧连接、重连、重新握手
+  hub.setIdentity({ SESSDATA: 's', bili_jct: 'j', DedeUserID: '42', buvid3: 'b3' }, 42)
+  await tick(20)
+  check('登录后 uid 更新', hub.uid === 42, String(hub.uid))
+  check('登录后 Cookie 头带 SESSDATA', hub.credCookie().includes('SESSDATA=s'), hub.credCookie())
+  check('身份切换后旧连接被断', first.closedBy === 'client')
+  check('身份切换后重连新上游', connections.length === 2, String(connections.length))
+  const second = connections[connections.length - 1]
+  await tick(10)
+  check('新连接发了 AUTH 包', second.sent.length >= 1)
+  // 解码 AUTH 包体确认 uid=42
+  let authUid = null
+  try {
+    const buf = second.sent[0]
+    const len = buf.readUInt32BE(0)
+    const body = JSON.parse(buf.subarray(16, len).toString('utf8'))
+    authUid = body.uid
+  } catch { /* 解析失败就当作没测到 */ }
+  check('AUTH 包用真实 uid（昵称不再脱敏）', authUid === 42, String(authUid))
+
+  // 退出登录：清身份，再重连一次回到 uid=0
+  hub.setIdentity(null, 0)
+  await tick(20)
+  check('退出登录后 uid 归零', hub.uid === 0, String(hub.uid))
+  check('退出登录后 cookie 为空', hub.credCookie() === '')
+  hub.dispose()
+}
+
 console.log(failed === 0 ? '\n全部通过' : `\n${failed} 项失败`)
 process.exitCode = failed === 0 ? 0 : 1
 process.exit(failed === 0 ? 0 : 1)

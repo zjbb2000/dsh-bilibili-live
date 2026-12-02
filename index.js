@@ -144,6 +144,30 @@ export async function apply(ctx) {
   }
 
   /**
+   * 把当前登录身份同步给弹幕中枢（M3）。
+   *
+   * 弹幕 token 与 uid 在握手时绑定：换身份后必须重连，
+   * 否则弹幕里一直是旧身份（未登录时昵称全是 `*`，登录后会看到真实昵称）。
+   * 失败不致命 —— 弹幕下一轮重连也会重新读 hub 上的身份。
+   */
+  async function syncHubIdentity() {
+    const cred = await readBiliCred()
+    if (!cred || !hasLoginCookies(cred)) {
+      hub.setIdentity(null, 0)
+      return
+    }
+    let uid = 0
+    try {
+      const status = await fetchLoginStatus(cookieHeader(cred))
+      uid = status.isLogin ? Number(status.mid) || 0 : 0
+    } catch { /* 拿不到 uid 就当匿名，不影响弹幕接收 */ }
+    hub.setIdentity(cred, uid)
+  }
+
+  // 插件启动时同步一次（重启后从 credentials 恢复登录态）
+  void syncHubIdentity()
+
+  /**
    * 令牌：**不再自己生成**。
    *
    * 改成直接用 DSH 的会话凭据后，这里只剩一个给前端看的版本标记 ——
@@ -229,6 +253,7 @@ export async function apply(ctx) {
                 buvid4: existing.buvid4 || result.cookies.buvid4 || '',
               })
               const status = await fetchLoginStatus(cookieHeader(saved))
+              await syncHubIdentity()
               return json({
                 ok: true, status: 'success',
                 isLogin: status.isLogin,
@@ -249,6 +274,12 @@ export async function apply(ctx) {
               return json({ ok: true, isLogin: false, uname: '', mid: '' })
             }
             const status = await fetchLoginStatus(cookieHeader(cred))
+            // 重启后 hub 是空的，前端第一次查状态时补一次同步；
+            // 只在身份不一致时做，避免每次 status 都把弹幕重连一遍。
+            const syncedMid = String(hub.uid || '')
+            if (status.isLogin && status.mid && syncedMid !== String(status.mid)) {
+              await syncHubIdentity()
+            }
             return json({
               ok: true,
               isLogin: status.isLogin,
@@ -264,6 +295,7 @@ export async function apply(ctx) {
         if (route === '/auth/logout') {
           try {
             await clearBiliCred()
+            await syncHubIdentity()
             return json({ ok: true, isLogin: false })
           } catch (e) {
             return json({ ok: false, error: String((e && e.message) || e) }, 502)

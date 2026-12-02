@@ -28,6 +28,7 @@ import {
   fetchDanmuInfo,
   normalizeDanmaku,
   reconnectDelay,
+  cookieHeader,
 } from './bili.js'
 
 /** 心跳间隔：60 秒不发会被踢，30 秒是官方参考实现的值。 */
@@ -122,9 +123,11 @@ class RoomChannel {
       }
     }
     // ★ 普通断线也要刷新 token，不等鉴权被拒（§5.7）
+    // M3：登录后带上 B 站 cookie，token 才会与真实 uid 绑定（昵称不再脱敏）。
     const info = await this.hub.fetchDanmuInfo(this.roomId, {
       buvid3: this.buvid3,
       ...(this.wbiKeys || {}),
+      cookie: this.hub.credCookie(),
     })
     this.token = info.token
     this.hosts = info.hosts
@@ -163,7 +166,8 @@ class RoomChannel {
       this.send(encodeAuth({
         roomId: Number(this.roomId),
         token: this.token,
-        uid: 0,
+        // M3：登录后用真实 uid；未登录仍是 0（昵称会被 B 站脱敏）
+        uid: this.hub.uid || 0,
         buvid3: this.buvid3,
       }))
       // 还没收到 AUTH_REPLY 就说"已连接"是谎报（§6.1 类型一.3）
@@ -291,6 +295,25 @@ class RoomChannel {
     if (this.silenceTimer) { clearInterval(this.silenceTimer); this.silenceTimer = null }
   }
 
+  /**
+   * M3：登录/登出后强制重新握手。
+   *
+   * 原来的 token 与 uid 绑定，换身份后必须重取；直接断掉当前 WS 并清 token，
+   * 让 start() 走一遍 prepare()。不重置 attempt —— 身份切换不是"连接失败"，
+   * 不该白白抬高退避档位。
+   */
+  resetIdentity() {
+    if (this.closed || this.handlers.size === 0) return
+    this.closeSocket(this.ws)
+    this.token = ''
+    this.hosts = []
+    // 若 start() 正在 prepare()，它会看到 handlers 仍在、继续用旧的 token 连；
+    // 为避免竞态，清掉 starting 标记让下一次 start() 能重新 prepare。
+    this.starting = false
+    this.setStatus('reconnecting', '登录状态已变化，正在重新连接弹幕')
+    void this.start()
+  }
+
   scheduleReconnect(forcedDelayMs) {
     if (this.closed || this.handlers.size === 0) return
     if (this.reconnectTimer) return
@@ -347,6 +370,30 @@ export class DanmakuHub {
     this.fetchDanmuInfo = options.fetchDanmuInfo || fetchDanmuInfo
     this.warn = options.warn || ((msg) => console.warn('[dsh-bili-live] ' + msg))
     this.disposed = false
+    // ── M3：登录身份（凭据只从 Host 的 credentials 读，不落盘在这里）──
+    this.cred = null
+    this.uid = 0
+  }
+
+  /** 当前登录身份对应的 Cookie 头；未登录返回空串。 */
+  credCookie() {
+    return this.cred ? cookieHeader(this.cred) : ''
+  }
+
+  /**
+   * 更新登录身份并让所有在跑的通道重连。
+   *
+   * token 与 uid 在 AUTH_REPLY 时绑定，换了身份必须重新握手，
+   * 否则弹幕里会一直是旧身份（未登录时是 `*`，登录后会看到真实昵称）。
+   * @param {object|null} cred 登录 cookie；null = 退出登录
+   * @param {string|number} uid 真实 mid
+   */
+  setIdentity(cred, uid) {
+    this.cred = cred || null
+    this.uid = Number(uid) || 0
+    for (const entry of this.channels.values()) {
+      if (!entry.closed) entry.resetIdentity()
+    }
   }
 
   channel(roomId) {
