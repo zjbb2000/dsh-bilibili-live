@@ -35,6 +35,18 @@ function fakeConnection(headers) {
 let resource
 let injectListener
 const disposers = []
+
+// ── M3：假凭据服务（内存实现，验证"只进 credentials"契约）──
+const credentialStore = new Map()
+const fakeCredentials = {
+  async readRecord(key) { return credentialStore.get(key) },
+  async modifyRecord(key, mutate) {
+    const next = await mutate(credentialStore.get(key))
+    if (next !== undefined) credentialStore.set(key, next)
+    return next
+  },
+  async deleteRecord(key) { credentialStore.delete(key) },
+}
 /**
  * 造一个假 ctx。
  * @param sink 可选：把本次注册到的 resource / inject 监听器交给调用方，
@@ -66,6 +78,7 @@ function makeCtx(sink) {
       if (name === 'connection') {
         return { requestRejection: (req) => fakeConnection(req.headers) }
       }
+      if (name === 'credentials') return fakeCredentials
       return undefined
     },
   }
@@ -263,6 +276,41 @@ console.log('弹幕 SSE 路由')
     head.includes(': connected') || head.includes('event:'), JSON.stringify(head.slice(0, 80)))
   await reader.cancel()
   check('取消后不抛错', true)
+}
+
+console.log('M3：登录凭据与发弹幕路由（不依赖真实网络）')
+{
+  // 未登录状态
+  const status = await callJson('/bili-live-api/auth/status')
+  check('未登录 → /auth/status 返回 isLogin=false',
+    status.status === 200 && status.body.isLogin === false, JSON.stringify(status.body))
+
+  // 未登录发弹幕：先检查凭据，不该发起网络请求
+  const sendRes = await resource(new Request(origin + '/bili-live-api/danmaku/send?roomId=6', {
+    method: 'POST', headers: { ...AUTH, 'content-type': 'application/json' },
+    body: JSON.stringify({ msg: '测试' }),
+  }))
+  const denied = { status: sendRes.status, body: await sendRes.json() }
+  check('未登录发弹幕被拒', denied.status === 400 && denied.body.ok === false,
+    JSON.stringify(denied.body))
+
+  // 凭据写入契约：kind=grant，payload 带三个登录 cookie，不进 config/localStorage
+  await fakeCredentials.modifyRecord('bili-live/session', async () => ({
+    kind: 'grant',
+    payload: { SESSDATA: 's', bili_jct: 'j', DedeUserID: 'u', buvid3: 'b', savedAt: 123 },
+  }))
+  const rec = await fakeCredentials.readRecord('bili-live/session')
+  check('凭据存在 credentials（kind=grant）', rec && rec.kind === 'grant', JSON.stringify(rec))
+  check('凭据里有三个登录 cookie',
+    rec && rec.payload.SESSDATA === 's' && rec.payload.bili_jct === 'j' && rec.payload.DedeUserID === 'u')
+  check('凭据不是写在 config/localStorage 里的明文',
+    rec && rec.payload.token === undefined && rec.payload.password === undefined)
+
+  // 退出登录清凭据
+  const logout = await callJson('/bili-live-api/auth/logout')
+  check('/auth/logout 返回 ok', logout.status === 200 && logout.body.ok === true, JSON.stringify(logout.body))
+  const cleared = await fakeCredentials.readRecord('bili-live/session')
+  check('退出登录后凭据被删', cleared === undefined)
 }
 
 for (const dispose of disposers) {

@@ -116,8 +116,13 @@ function flatten(playurl) {
   return out
 }
 
-/** app-room 通道：尊重 qn，HEVC / AV1 只有这条路。 */
-export async function fetchAppRoom(roomId, qn, codec) {
+/**
+ * app-room 通道：尊重 qn，HEVC / AV1 只有这条路。
+ *
+ * M3：传入 cred（登录 cookie）时带上，未登录时最高 250，
+ * 登录后才可能拿到 10000 原画。cred 是可选参数，不传时行为与 M1 完全一致。
+ */
+export async function fetchAppRoom(roomId, qn, codec, cred) {
   const qs = new URLSearchParams({
     appkey: 'iVGUTjsxvpLeuDCf',
     build: '6250300',
@@ -132,9 +137,12 @@ export async function fetchAppRoom(roomId, qn, codec) {
     qn: String(qn),
     room_id: roomId,
   })
+  const headers = { 'User-Agent': APP_UA }
+  const cookie = cred ? cookieHeader(cred) : ''
+  if (cookie) headers.Cookie = cookie
   const res = await fetch(
     'https://api.live.bilibili.com/xlive/app-room/v2/index/getRoomPlayInfo?' + qs.toString(),
-    { headers: { 'User-Agent': APP_UA }, signal: AbortSignal.timeout(12000) },
+    { headers, signal: AbortSignal.timeout(12000) },
   )
   const body = await res.json()
   if (body.code !== 0) throw new Error('code=' + body.code + ' ' + (body.message || ''))
@@ -144,7 +152,7 @@ export async function fetchAppRoom(roomId, qn, codec) {
 }
 
 /** web 通道：兜底，只有 AVC，未登录固定 250。 */
-export async function fetchWebRoom(roomId, qn) {
+export async function fetchWebRoom(roomId, qn, cred) {
   const qs = new URLSearchParams({
     room_id: roomId,
     protocol: '0,1',
@@ -156,9 +164,12 @@ export async function fetchWebRoom(roomId, qn) {
     dolby: '5',
     panorama: '1',
   })
+  const headers = channelHeaders('web')
+  const cookie = cred ? cookieHeader(cred) : ''
+  if (cookie) headers.Cookie = cookie
   const res = await fetch(
     'https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?' + qs.toString(),
-    { headers: channelHeaders('web'), signal: AbortSignal.timeout(12000) },
+    { headers, signal: AbortSignal.timeout(12000) },
   )
   const body = await res.json()
   if (body.code !== 0) throw new Error('code=' + body.code + ' ' + (body.message || ''))
@@ -188,23 +199,25 @@ export function pickStream(candidates) {
  * 完整取流：app-room → 失败退回 web。
  * @returns {{stream: object, channel: string, notes: string[]}}
  */
-export async function resolveStream(roomId, qn, codec) {
+export async function resolveStream(roomId, qn, codec, cred) {
   const notes = []
-  try {
-    const candidates = await fetchAppRoom(roomId, qn, codec)
-    const picked = pickStream(candidates)
-    if (picked) return { stream: picked, channel: 'app', notes }
-    notes.push('app-room 没有可用地址')
-  } catch (e) {
-    notes.push('app-room 失败：' + String((e && e.message) || e))
-  }
-  try {
-    const candidates = await fetchWebRoom(roomId, qn)
-    const picked = pickStream(candidates)
-    if (picked) return { stream: picked, channel: 'web', notes }
-    notes.push('web 通道没有可用地址')
-  } catch (e) {
-    notes.push('web 失败：' + String((e && e.message) || e))
+  // M3：登录态下 web v2 通道明确接受 SESSDATA，是拿原画（current_qn=10000）
+  // 的最稳路径；app-room 用 App UA + web cookie 的组合未验证，登录时仅作兜底。
+  // 未登录时保持 M1 的顺序（app-room 优先，尊重 qn / HEVC / AV1）。
+  const loggedIn = Boolean(cred && hasLoginCookies(cred))
+  const attempts = loggedIn
+    ? [['web', () => fetchWebRoom(roomId, qn, cred)], ['app', () => fetchAppRoom(roomId, qn, codec, cred)]]
+    : [['app', () => fetchAppRoom(roomId, qn, codec, cred)], ['web', () => fetchWebRoom(roomId, qn, cred)]]
+
+  for (const [channel, run] of attempts) {
+    try {
+      const candidates = await run()
+      const picked = pickStream(candidates)
+      if (picked) return { stream: picked, channel, notes }
+      notes.push(channel + ' 通道没有可用地址')
+    } catch (e) {
+      notes.push(channel + ' 失败：' + String((e && e.message) || e))
+    }
   }
   const error = new Error('取流失败：' + notes.join(' / '))
   error.notes = notes
@@ -747,4 +760,209 @@ export function reconnectDelay(attempt, ended) {
   const n = Math.max(1, Math.floor(attempt || 1))
   if (ended) return Math.min(n, 5)
   return Math.min(5 * Math.pow(2, n - 1), 60)
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// M3：扫码登录 / 登录态 / 发弹幕
+//
+// 设计原则（沿用 M1/M2）：
+//   1. 协议与解析写成纯函数（cookie 解析、状态映射、msg/send 参数），
+//      能在离线自检里钉死；fetch 部分只做"组装 + 调用"。
+//   2. 所有请求都从 Host 半发出（B站 API 无 CORS），浏览器只调我们的代理。
+//   3. 凭据只进 ctx.credentials —— 本模块只接收 cookie 字符串，不碰存储。
+// ══════════════════════════════════════════════════════════════════════
+
+/** 登录态需要的三个 cookie（少一个发弹幕会 -101）。 */
+export const LOGIN_COOKIE_NAMES = ['SESSDATA', 'bili_jct', 'DedeUserID']
+
+/**
+ * 从 Set-Cookie 头数组里解析出 cookie 名 → 值。
+ *
+ * Node 的 `headers.getSetCookie()` 会正确拆分多个 Set-Cookie；
+ * 也兼容手工传进来的字符串数组（自检用）。
+ * @param {string[]} setCookies
+ * @returns {Record<string,string>}
+ */
+export function parseSetCookies(setCookies) {
+  const out = {}
+  for (const line of Array.isArray(setCookies) ? setCookies : []) {
+    const first = String(line).split(';', 1)[0]
+    const eq = first.indexOf('=')
+    if (eq <= 0) continue
+    const name = first.slice(0, eq).trim()
+    const value = first.slice(eq + 1).trim()
+    if (name) out[name] = value
+  }
+  return out
+}
+
+/**
+ * 把凭据对象拼成 Cookie 头。顺序固定，便于自检断言。
+ * @param {{SESSDATA?:string, bili_jct?:string, DedeUserID?:string, buvid3?:string, buvid4?:string}} cred
+ */
+export function cookieHeader(cred) {
+  const pairs = []
+  for (const name of LOGIN_COOKIE_NAMES) {
+    const value = cred && cred[name]
+    if (value) pairs.push(name + '=' + value)
+  }
+  if (cred && cred.buvid3) pairs.push('buvid3=' + cred.buvid3)
+  return pairs.join('; ')
+}
+
+/** 判断凭据是否足以尝试登录态校验。 */
+export function hasLoginCookies(cred) {
+  return Boolean(cred && LOGIN_COOKIE_NAMES.every((name) => Boolean(cred[name])))
+}
+
+/**
+ * 扫码登录的状态码映射（data.code）。
+ * 0 成功 / 86038 已过期 / 86090 已扫未确认 / 86101 未扫描。
+ */
+export const QR_STATUS = {
+  SUCCESS: 0,
+  EXPIRED: 86038,
+  SCANNED: 86090,
+  WAITING: 86101,
+}
+
+/** 把扫码 poll 的 data.code 归一成前端好用的状态字。 */
+export function qrStatus(code) {
+  switch (Number(code)) {
+    case QR_STATUS.SUCCESS: return 'success'
+    case QR_STATUS.EXPIRED: return 'expired'
+    case QR_STATUS.SCANNED: return 'scanned'
+    case QR_STATUS.WAITING: return 'waiting'
+    default: return 'unknown'
+  }
+}
+
+/**
+ * 生成登录二维码。
+ * @returns {Promise<{url: string, qrcodeKey: string}>}
+ */
+export async function fetchQrcode() {
+  const res = await fetch('https://passport.bilibili.com/x/passport-login/web/qrcode/generate', {
+    headers: { 'User-Agent': BROWSER_UA, Referer: 'https://passport.bilibili.com/' },
+    signal: AbortSignal.timeout(12000),
+  })
+  const body = await res.json()
+  if (body.code !== 0 || !body.data || !body.data.qrcode_key) {
+    throw new Error('生成二维码失败：code=' + body.code + ' ' + (body.message || ''))
+  }
+  return { url: String(body.data.url), qrcodeKey: String(body.data.qrcode_key) }
+}
+
+/**
+ * 轮询扫码结果。成功时把 Set-Cookie 里的登录字段解析出来。
+ *
+ * 注意：poll 返回体可能带 `data.url`（扫码跳转），但凭据在 HTTP Set-Cookie 里，
+ * 浏览器 JS 读不到（forbidden header）—— 必须由 Host 解析并写进 credentials。
+ * @returns {Promise<{status: string, rawCode: number, cookies: Record<string,string>}>}
+ */
+export async function pollQrcode(qrcodeKey) {
+  const res = await fetch(
+    'https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=' +
+      encodeURIComponent(qrcodeKey),
+    {
+      headers: { 'User-Agent': BROWSER_UA, Referer: 'https://passport.bilibili.com/' },
+      signal: AbortSignal.timeout(12000),
+    },
+  )
+  const body = await res.json()
+  const code = Number(body && body.data && body.data.code)
+  const status = qrStatus(code)
+  const setCookies = typeof res.headers.getSetCookie === 'function'
+    ? res.headers.getSetCookie() : []
+  const cookies = parseSetCookies(setCookies)
+  return { status, rawCode: code, cookies, url: body && body.data && body.data.url }
+}
+
+/**
+ * 校验登录态。用 nav 的 data.isLogin 判断，不靠 cookie 里有没有字。
+ * @returns {Promise<{isLogin: boolean, uname: string, mid: string, needCaptcha: boolean}>}
+ */
+export async function fetchLoginStatus(cookie) {
+  const res = await fetch('https://api.bilibili.com/x/web-interface/nav', {
+    headers: {
+      'User-Agent': BROWSER_UA,
+      Referer: 'https://www.bilibili.com/',
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    signal: AbortSignal.timeout(12000),
+  })
+  const body = await res.json()
+  const data = body && body.data || {}
+  return {
+    isLogin: data.isLogin === true,
+    uname: String(data.uname || ''),
+    mid: String(data.mid || ''),
+    needCaptcha: body.code === -403,
+  }
+}
+
+/**
+ * 构造发弹幕的 POST 参数。
+ *
+ * 纯函数，便于自检钉死参数名（尤其 csrf=bili_jct、roomid 用真实长 ID、
+ * rnd 是秒级时间戳）。返回 URLSearchParams，调用方直接当 body 发。
+ */
+export function buildDanmakuSendParams(roomId, msg, cred, opts = {}) {
+  return {
+    roomid: String(roomId),
+    msg: String(msg),
+    buvid3: String((cred && cred.buvid3) || ''),
+    csrf: String((cred && cred.bili_jct) || ''),
+    csrf_token: String((cred && cred.bili_jct) || ''),
+    bubble: '0',
+    color: String((opts && opts.color) || 16777215),
+    mode: '1',
+    fontsize: '25',
+    rnd: String(opts && opts.rnd ? opts.rnd : Math.floor(Date.now() / 1000)),
+    dm_type: '0',
+  }
+}
+
+/**
+ * 发弹幕。返回归一化结果。
+ *
+ * 两个坑（§5.8）：
+ *   1. 部分拒绝仍返回 code=0，但 message/msg 是 "f" 之类的失败提示 —— 必须扫描；
+ *   2. POST 绝不自动重试（超时后重试会发两条）。
+ *
+ * @returns {Promise<{ok: boolean, error?: string, retryable?: boolean}>}
+ */
+export async function sendLiveDanmaku(roomId, msg, cred, opts = {}) {
+  if (!hasLoginCookies(cred)) {
+    return { ok: false, error: '发弹幕需要先登录', retryable: false }
+  }
+  const text = String(msg || '').trim()
+  if (!text) return { ok: false, error: '弹幕不能为空', retryable: false }
+  const params = buildDanmakuSendParams(roomId, text, cred, opts)
+  const body = new URLSearchParams(params).toString()
+  const res = await fetch('https://api.live.bilibili.com/msg/send', {
+    method: 'POST',
+    headers: {
+      'User-Agent': BROWSER_UA,
+      Referer: 'https://live.bilibili.com/' + roomId,
+      Origin: 'https://live.bilibili.com',
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Cookie: cookieHeader(cred),
+    },
+    body,
+    signal: AbortSignal.timeout(12000),
+  })
+  const data = await res.json().catch(() => ({}))
+  const code = Number(data && data.code)
+  // 部分失败 code=0 但 message/msg 是 "f"；扫两层
+  const suspicious = [data && data.message, data && data.msg,
+    data && data.data && data.data.message, data && data.data && data.data.msg]
+    .filter((v) => typeof v === 'string' && v && v !== 'ok' && v !== '0')
+  if (code !== 0 || suspicious.length > 0) {
+    const error = suspicious[0] || (data && data.message) || ('发送失败 code=' + code)
+    // 频控 10031：熔断，不可重试
+    const retryable = code !== 10031 && code !== -101
+    return { ok: false, error: String(error), retryable }
+  }
+  return { ok: true }
 }

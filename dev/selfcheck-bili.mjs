@@ -11,6 +11,12 @@ import {
   hostAllowed,
   pickStream,
   rewriteManifest,
+  parseSetCookies,
+  cookieHeader,
+  hasLoginCookies,
+  qrStatus,
+  buildDanmakuSendParams,
+  LOGIN_COOKIE_NAMES,
 } from '../bili.js'
 
 let failed = 0
@@ -87,6 +93,52 @@ check('主清单的 STREAM-INF 行保留', masterOut.includes('#EXT-X-STREAM-INF
 console.log('画质档位')
 check('10000 = 原画', QN_LABEL[10000] === '原画')
 check('250 = 超清', QN_LABEL[250] === '超清')
+
+console.log('M3：扫码登录 / cookie / 发弹幕纯函数')
+{
+  // Set-Cookie 解析：多个 cookie + 带属性
+  const parsed = parseSetCookies([
+    'SESSDATA=abc%2Fdef; Path=/; HttpOnly; Secure',
+    'bili_jct=token123; path=/',
+    'DedeUserID=456; expires=Wed, 01 Jan 2031 00:00:00 GMT',
+    'buvid3=XYZ; Path=/',
+  ])
+  check('解析 Set-Cookie 的 SESSDATA', parsed.SESSDATA === 'abc%2Fdef', parsed.SESSDATA)
+  check('解析 bili_jct', parsed.bili_jct === 'token123', parsed.bili_jct)
+  check('解析 DedeUserID', parsed.DedeUserID === '456', parsed.DedeUserID)
+  check('解析 buvid3', parsed.buvid3 === 'XYZ', parsed.buvid3)
+  check('三个登录 cookie 名齐全',
+    LOGIN_COOKIE_NAMES.join(',') === 'SESSDATA,bili_jct,DedeUserID')
+
+  // cookie 拼装：顺序固定，缺的不写
+  const header = cookieHeader({ SESSDATA: 's', bili_jct: 'j', DedeUserID: 'u', buvid3: 'b' })
+  check('cookieHeader 顺序固定且带 buvid3',
+    header === 'SESSDATA=s; bili_jct=j; DedeUserID=u; buvid3=b', header)
+  check('cookieHeader 跳过缺的字段',
+    cookieHeader({ SESSDATA: 's' }) === 'SESSDATA=s')
+  check('hasLoginCookies：三个齐全为 true',
+    hasLoginCookies({ SESSDATA: 's', bili_jct: 'j', DedeUserID: 'u' }) === true)
+  check('hasLoginCookies：少一个为 false',
+    hasLoginCookies({ SESSDATA: 's', bili_jct: 'j' }) === false)
+
+  // 扫码状态映射
+  check('扫码 0 = success', qrStatus(0) === 'success')
+  check('扫码 86038 = expired', qrStatus(86038) === 'expired')
+  check('扫码 86090 = scanned', qrStatus(86090) === 'scanned')
+  check('扫码 86101 = waiting', qrStatus(86101) === 'waiting')
+  check('扫码未知码 = unknown', qrStatus(99999) === 'unknown')
+
+  // 发弹幕参数
+  const params = buildDanmakuSendParams('7734200', '你好', {
+    SESSDATA: 's', bili_jct: 'JCT', DedeUserID: 'u', buvid3: 'BV3',
+  }, { rnd: 123456 })
+  check('发弹幕 roomid 是真实长 ID', params.roomid === '7734200', params.roomid)
+  check('发弹幕 csrf = bili_jct', params.csrf === 'JCT' && params.csrf_token === 'JCT')
+  check('发弹幕带 buvid3', params.buvid3 === 'BV3')
+  check('发弹幕 rnd 可注入（秒级时间戳）', params.rnd === '123456')
+  check('发弹幕 mode=1 / dm_type=0', params.mode === '1' && params.dm_type === '0')
+  check('弹幕文本原样传入', params.msg === '你好')
+}
 
 if (process.argv.includes('--network')) {
   const { resolveStream } = await import('../bili.js')

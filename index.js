@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import QRCode from 'qrcode'
 
 import {
   QN_LABEL,
@@ -24,6 +25,12 @@ import {
   fetchUpstream,
   resolveStream,
   rewriteManifest,
+  fetchQrcode,
+  pollQrcode,
+  fetchLoginStatus,
+  sendLiveDanmaku,
+  hasLoginCookies,
+  cookieHeader,
 } from './bili.js'
 import { DanmakuHub } from './danmaku.js'
 
@@ -81,6 +88,61 @@ export async function apply(ctx) {
   })
   ctx.effect(() => () => hub.dispose())
 
+  // ── M3：B 站登录凭据（只进 ctx.credentials，绝不进 config / localStorage）──
+  //
+  // credentialKey 格式是 `<scope>/<id>`，两段都必须是小写连字符标识符。
+  // scope 用插件名去掉前缀（bili-live），id 用 session。
+  const CRED_KEY = 'bili-live/session'
+
+  /** 凭据服务是可选依赖：取不到时登录功能禁用，但取流/弹幕等 M1/M2 功能不受影响。 */
+  function credentials() {
+    const c = ctx.get('credentials')
+    return c && typeof c.readRecord === 'function' ? c : null
+  }
+
+  /** 读回 B 站凭据；任何异常都当成"未登录"，不让存储层故障拖垮面板。 */
+  async function readBiliCred() {
+    const c = credentials()
+    if (!c) return null
+    try {
+      const rec = await c.readRecord(CRED_KEY)
+      if (!rec || rec.kind !== 'grant' || !rec.payload) return null
+      return {
+        SESSDATA: String(rec.payload.SESSDATA || ''),
+        bili_jct: String(rec.payload.bili_jct || ''),
+        DedeUserID: String(rec.payload.DedeUserID || ''),
+        buvid3: String(rec.payload.buvid3 || ''),
+        buvid4: String(rec.payload.buvid4 || ''),
+      }
+    } catch (e) {
+      console.warn('[dsh-bili-live] 读凭据失败（当作未登录）：' + (e && e.message))
+      return null
+    }
+  }
+
+  /** 写凭据。buvid 不是凭据但一起存，避免每次重启都重新取（方案 M3 第 4 条）。 */
+  async function writeBiliCred(cookies) {
+    const c = credentials()
+    if (!c) throw new Error('当前环境没有凭据服务，无法保存登录状态')
+    const payload = {
+      SESSDATA: String(cookies.SESSDATA || ''),
+      bili_jct: String(cookies.bili_jct || ''),
+      DedeUserID: String(cookies.DedeUserID || ''),
+      buvid3: String(cookies.buvid3 || ''),
+      buvid4: String(cookies.buvid4 || ''),
+      savedAt: Date.now(),
+    }
+    await c.modifyRecord(CRED_KEY, async () => ({ kind: 'grant', payload }))
+    return payload
+  }
+
+  /** 退出登录：删掉凭据记录。 */
+  async function clearBiliCred() {
+    const c = credentials()
+    if (!c) return
+    await c.deleteRecord(CRED_KEY)
+  }
+
   /**
    * 令牌：**不再自己生成**。
    *
@@ -125,6 +187,103 @@ export async function apply(ctx) {
             error: '需要先通过 DSH 的页面登录，请从 DSH 主窗口打开本页面',
             reason: 'unauthenticated',
           }, rejection)
+        }
+
+        // ── M3：扫码登录 ──
+        // 所有 auth 路由都经过上面的会话鉴权；B 站凭据只进 ctx.credentials。
+        if (route === '/auth/qrcode') {
+          try {
+            const { url, qrcodeKey } = await fetchQrcode()
+            // 二维码内容用成熟的 qrcode 库生成（Host 半），前端只需 <img src>。
+            // 不引前端库，也不让浏览器直连 B 站（无 CORS）。
+            const png = await QRCode.toDataURL(url, {
+              errorCorrectionLevel: 'M', margin: 1, width: 220,
+            })
+            return json({ ok: true, qrcodeKey, png })
+          } catch (e) {
+            return json({ ok: false, error: String((e && e.message) || e) }, 502)
+          }
+        }
+
+        if (route === '/auth/poll') {
+          const key = (url.searchParams.get('key') || '').trim()
+          if (!key) return json({ ok: false, error: '缺少 qrcode_key' }, 400)
+          try {
+            const result = await pollQrcode(key)
+            if (result.status === 'success') {
+              const missing = ['SESSDATA', 'bili_jct', 'DedeUserID']
+                .filter((name) => !result.cookies[name])
+              if (missing.length > 0) {
+                // 登录成功但没拿到完整 cookie：不写半套凭据（发弹幕会 -101）
+                return json({
+                  ok: false,
+                  status: 'error',
+                  error: '登录成功但缺少 cookie：' + missing.join(', ') + '，请重试',
+                }, 502)
+              }
+              // 带上已有的 buvid（如果有），避免登录后 buvid 变化导致风控
+              const existing = (await readBiliCred()) || {}
+              const saved = await writeBiliCred({
+                ...result.cookies,
+                buvid3: existing.buvid3 || result.cookies.buvid3 || '',
+                buvid4: existing.buvid4 || result.cookies.buvid4 || '',
+              })
+              const status = await fetchLoginStatus(cookieHeader(saved))
+              return json({
+                ok: true, status: 'success',
+                isLogin: status.isLogin,
+                uname: status.uname,
+                mid: status.mid,
+              })
+            }
+            return json({ ok: true, status: result.status, rawCode: result.rawCode })
+          } catch (e) {
+            return json({ ok: false, error: String((e && e.message) || e) }, 502)
+          }
+        }
+
+        if (route === '/auth/status') {
+          try {
+            const cred = await readBiliCred()
+            if (!cred || !hasLoginCookies(cred)) {
+              return json({ ok: true, isLogin: false, uname: '', mid: '' })
+            }
+            const status = await fetchLoginStatus(cookieHeader(cred))
+            return json({
+              ok: true,
+              isLogin: status.isLogin,
+              uname: status.uname,
+              mid: status.mid,
+              needCaptcha: status.needCaptcha,
+            })
+          } catch (e) {
+            return json({ ok: true, isLogin: false, error: String((e && e.message) || e) })
+          }
+        }
+
+        if (route === '/auth/logout') {
+          try {
+            await clearBiliCred()
+            return json({ ok: true, isLogin: false })
+          } catch (e) {
+            return json({ ok: false, error: String((e && e.message) || e) }, 502)
+          }
+        }
+
+        // ── M3：发弹幕 ──
+        if (route === '/danmaku/send') {
+          const roomId = (url.searchParams.get('roomId') || '').trim()
+          if (badRoom(roomId)) return json({ ok: false, error: '房间号必须是数字' }, 400)
+          // POST body 用 JSON：{ msg }
+          const body = await request.json().catch(() => ({}))
+          const msg = String((body && body.msg) || '').slice(0, 100)
+          const cred = await readBiliCred()
+          try {
+            const result = await sendLiveDanmaku(roomId, msg, cred, { rnd: body && body.rnd })
+            return json(result, result.ok ? 200 : 400)
+          } catch (e) {
+            return json({ ok: false, error: String((e && e.message) || e) }, 502)
+          }
         }
 
         // ── hls.js：自建路由，理由见文件头注释 ──
@@ -182,7 +341,9 @@ export async function apply(ctx) {
 
           let resolved
           try {
-            resolved = await resolveStream(roomId, qn, codec)
+            // M3：登录态下带 B 站 cookie，才有机会拿到 current_qn=10000 原画
+            const cred = await readBiliCred()
+            resolved = await resolveStream(roomId, qn, codec, cred)
           } catch (e) {
             return json({ ok: false, error: String((e && e.message) || e), notes: e.notes || [] }, 502)
           }
