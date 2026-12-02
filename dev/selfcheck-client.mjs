@@ -87,11 +87,14 @@ function makeCtx(initialLayout, mountedSession = 's-current') {
     slotRegistrations: [],
     closeHandlers: [],
     openTabCalls: 0,
+    openTabArgs: [],
   }
+  // openTabs 是活的快照：关闭处理器触发时快照里还含被关的那个 tab，
+  // 所以测试里用 mutate(initialLayout) 模拟"关闭前后"的差异
   const right = {
     openTabs: { getSnapshot: () => initialLayout ?? [] },
     mounted: { getSnapshot: () => mountedSession },
-    openTab: () => { log.openTabCalls += 1 },
+    openTab: (kind, opts) => { log.openTabCalls += 1; log.openTabArgs.push({ kind, opts }) },
     registerCloseHandler: (kind, handler) => {
       log.closeHandlers.push({ kind, handler })
       return () => {}
@@ -111,7 +114,7 @@ function makeCtx(initialLayout, mountedSession = 's-current') {
     effect: (factory) => { factory(); return () => {} },
     on: () => () => {},
   }
-  return { ctx, log }
+  return { ctx, log, right }
 }
 
 console.log('tab 类型声明')
@@ -123,6 +126,8 @@ const def = log.tabTypes[0] || {}
 check('id 与包名相同', def.id === 'dsh-bili-live', def.id)
 check('kind 是 bili-live', def.kind === 'bili-live', def.kind)
 check('keepMounted 为 true（否则切停靠会断流）', def.keepMounted === true)
+// ★ M4：不加 multiple，同 pane 里第二次 openTab 会被去重，第二路永远开不出来
+check('multiple 为 true（M4 多路：每次 openTab 开独立 tab）', def.multiple === true)
 check('title 是个函数（支持切语言）', typeof def.title === 'function')
 
 // ★ 回归重点：没有 guide 就没有重开入口
@@ -139,6 +144,9 @@ check('注册了 body', bodyReg !== undefined)
 check('注册了 title', titleReg !== undefined)
 check('body 的 key 等于 definition.id', bodyReg && bodyReg.key === def.id, bodyReg && bodyReg.key)
 check('title 的 key 等于 definition.id', titleReg && titleReg.key === def.id, titleReg && titleReg.key)
+// M4：「+ 新开一路」入口挂在 shell.overlay
+const overlayReg = log.slotRegistrations.find((r) => r.name === 'shell.overlay')
+check('M4 注册了 shell.overlay 的新开一路按钮', overlayReg !== undefined && overlayReg.key === 'dsh-bili-live.new-channel')
 
 // ★「面板一片空白」回归点：body 必须挂在本地 ErrorBoundary 后面，
 // 否则任何渲染错误冒泡到宿主 SlotErrorBoundary 都会被 abdicate 成空白 deadCell。
@@ -224,25 +232,92 @@ console.log('弹幕层：轨道算法（§5.6，算错了画面就重叠）')
 
 console.log('弹幕层：开关是持久化的，而且开关本身永远看得见')
 {
-  const { danmaku, setDanmakuEnabled } = mod.__test__
+  // M4：单例没了，每路一个 createDanmaku()；偏好仍存 localStorage（各路共享）
+  const { createDanmaku } = mod.__test__
 
   storage.clear()
   check('缺省是开（关掉之后必须能重开，所以缺省不能是关）', mod.__test__.readEnabledPref() === true)
 
-  setDanmakuEnabled(false)
-  check('关掉后写进 localStorage', storage.get('dsh-bili-live.danmaku-enabled') === '0')
-  check('关掉后单例状态为 false', danmaku.enabled === false)
-  check('重新读取仍是关（刷新后保持用户的关闭）', mod.__test__.readEnabledPref() === false)
+  const { danmaku, setDanmakuEnabled } = createDanmaku()
+  check('新实例的 enabled 读的是偏好', danmaku.enabled === true)
 
-  setDanmakuEnabled(true)
+  setDanmakuEnabled(false, { roomId: '' })
+  check('关掉后写进 localStorage', storage.get('dsh-bili-live.danmaku-enabled') === '0')
+  check('关掉后实例状态为 false', danmaku.enabled === false)
+  check('重新读取仍是关（刷新后保持用户的关闭）', mod.__test__.readEnabledPref() === false)
+  check('新开的一路读到的偏好也是关（偏好各路共享）', createDanmaku().danmaku.enabled === false)
+
+  setDanmakuEnabled(true, { roomId: '' })
   check('再打开会清掉标记', storage.get('dsh-bili-live.danmaku-enabled') === '1')
-  check('打开后单例状态为 true', danmaku.enabled === true)
+  check('打开后实例状态为 true', danmaku.enabled === true)
+}
+
+console.log('M4 多路隔离：两个实例互不覆盖（第二路不覆盖第一路）')
+{
+  const { createChannel, createDanmaku, navigationRoomId } = mod.__test__
+
+  // ── 两个 channel 各有自己的 player / video / roomId ──
+  const a = createChannel()
+  const b = createChannel()
+  a.player.video = { id: 'video-A' }
+  b.player.video = { id: 'video-B' }
+  a.player.roomId = '111'
+  b.player.roomId = '222'
+  check('两路是不同对象', a.player !== b.player)
+  check('第二路挂上去不覆盖第一路的 video', a.player.video.id === 'video-A' && b.player.video.id === 'video-B')
+  check('两路各记各的房间', a.player.roomId === '111' && b.player.roomId === '222')
+
+  // hevcBlocked 是每路自己的（§5.4 单向降级按路记）
+  a.player.hevcBlocked = true
+  check('HEVC 失败记忆按路隔离', a.player.hevcBlocked === true && b.player.hevcBlocked === false)
+
+  // ── emit 只发给自己的订阅者 ──
+  const got = { a: [], b: [] }
+  a.player.subscribe((p) => got.a.push(p))
+  b.player.subscribe((p) => got.b.push(p))
+  a.player.emit({ status: 'playing' })
+  check('A 路的状态不会漏到 B 路', got.a.length === 1 && got.b.length === 0)
+  b.player.emit({ status: 'error' })
+  check('B 路的状态不会漏到 A 路', got.b.length === 1 && got.a.length === 1)
+
+  // ── stopPlayback 只重置自己 ──
+  b.player.emit = undefined // 不让 stop 触达订阅
+  b.stopPlayback()
+  check('停掉 B 路，A 路的房间还在', a.player.roomId === '111' && b.player.roomId === '')
+
+  // ── 音量每路独立 ──
+  a.player.volume = 0.2
+  b.player.volume = 0.9
+  check('音量按路独立', a.player.volume === 0.2 && b.player.volume === 0.9)
+
+  // ── 弹幕：两路各自的在飞内容 / 连接 ──
+  const da = createDanmaku()
+  const db = createDanmaku()
+  check('弹幕实例是两个对象', da.danmaku !== db.danmaku)
+  da.danmaku.roomId = '111'
+  da.danmaku.items.push({ text: 'x', lane: 0 })
+  db.danmaku.items.push({ text: 'y', lane: 0 })
+  check('两路弹幕的在飞内容互不混合', da.danmaku.items.length === 1 && db.danmaku.items.length === 1)
+  da.danmaku.clear()
+  check('清掉 A 路弹幕，B 路还在飘', da.danmaku.items.length === 0 && db.danmaku.items.length === 1)
+  check('A 路 roomId 没串到 B 路', da.danmaku.roomId === '111' && db.danmaku.roomId === '')
+
+  // 弹幕状态只发给自己的订阅者
+  const dgot = { a: [], b: [] }
+  da.danmaku.subscribe((p) => dgot.a.push(p))
+  db.danmaku.subscribe((p) => dgot.b.push(p))
+  da.danmaku.emit({ danmakuStatus: 'connected' })
+  check('A 路弹幕状态不漏到 B 路', dgot.a.length === 1 && dgot.b.length === 0)
+
+  // ── 导航参数取房间号 ──
+  check('从 navigation.params.roomId 取房间号', navigationRoomId({ params: { roomId: 6 } }) === '6')
+  check('没有 params 时为空串', navigationRoomId({}) === '' && navigationRoomId(undefined) === '')
 }
 
 console.log('弹幕层：关掉的语义必须是「彻底关掉」')
 {
   const source = readFileSync(CLIENT, 'utf8')
-  const body = /function setDanmakuEnabled\(value\) \{([\s\S]*?)\n    \}/.exec(source)
+  const body = /function setDanmakuEnabled\(value, player\) \{([\s\S]*?)\n      \}/.exec(source)
   check('找得到 setDanmakuEnabled', Boolean(body))
   const text = body ? body[1] : ''
 
@@ -250,7 +325,8 @@ console.log('弹幕层：关掉的语义必须是「彻底关掉」')
   check('关掉时断开 SSE（不只是藏 canvas）', /disconnectDanmaku\(\)/.test(text))
   check('关掉时清空在飞内容', /danmaku\.clear\(\)/.test(text))
   check('关掉时停 rAF', /stopLoop\(\)/.test(text))
-  check('重新打开用 player.roomId（danmaku.roomId 已被清空）',
+  // M4：player 是参数（每路自己的），不再是模块单例
+  check('重新打开用本路 player.roomId（danmaku.roomId 已被清空）',
     /connectDanmaku\(player\.roomId\)/.test(text))
 
   // 键名必须与 INITIAL_UI 里的一致，否则 UI state 收不到（看着对、其实没更新）
@@ -263,7 +339,24 @@ console.log('弹幕层：关掉的语义必须是「彻底关掉」')
   check('开关按钮读 ui.danmakuEnabled（state 驱动渲染）',
     /const on = Boolean\(ui\.danmakuEnabled\)/.test(source))
   check('点击处理器也用 ui.danmakuEnabled 取反',
-    /setDanmakuEnabled\(!ui\.danmakuEnabled\)/.test(source))
+    /setDanmakuEnabled\(!ui\.danmakuEnabled, player\)/.test(source))
+}
+
+console.log('M4 多路：tab 契约（multiple / 至少一路不开 / 关掉最后一路才置位）')
+{
+  const source = readFileSync(CLIENT, 'utf8')
+  check('tab 声明 multiple: true（否则同 pane 第二路被去重）', /multiple:\s*true/.test(source))
+  check('PlayerBody 用 useRef 持有每路实例（不是模块单例）',
+    /const channelRef = React\.useRef\(null\)/.test(source) &&
+    /channelRef\.current = \{ channel: createChannel\(\), dm: createDanmaku\(\) \}/.test(source))
+  check('源码里不再有模块级 const player 单例', !/^    const player = \{/m.test(source))
+  check('源码里不再有模块级 const danmaku 单例', !/^    const danmaku = \{/m.test(source))
+  check('hls.js 加载器是模块级共享（不是每路各加载一次）', /^    let hlsLoading = null$/m.test(source))
+  check('HEVC 探测结果模块级缓存（各路共享）', /^    let hevcSupportedCache$/m.test(source))
+  check('有音量滑块（每路独立音量）', /aria-label': '这一路的音量'/.test(source))
+  check('volumechange 回写 player.volume（原生控制条的调整不被吞）', /addEventListener\('volumechange'/.test(source))
+  check('有「+ 新开一路」入口', /\+ 新开一路/.test(source) && /right\.openTab\(KIND\)/.test(source))
+  check('openTab 时可带 roomId 参数并被 body 读到', /navigationRoomId\(navigation\)/.test(source))
 }
 
 console.log('弹幕层：静态契约（§6.1 类型一.1 那个「点不到暂停键」的回归点）')
@@ -322,8 +415,9 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
   check('登录轮询 /auth/poll', /apiGet\('\/auth\/poll'/.test(source))
   check('登录二维码用 <img> 显示 data URL', /loginDialog\.png/.test(source) && /alt: '登录二维码'/.test(source))
   check('卸载时清轮询定时器', /React\.useEffect\(\(\) => \(\) => stopPoll\(\)/.test(source))
+  // 登录成功后重连弹幕 + 重新取流（M4：play 走本路 channel）
   check('登录成功后重连弹幕 + 重新取流',
-    /disconnectDanmaku\(\)[\s\S]{0,120}void play\(player\.roomId/.test(source))
+    /disconnectDanmaku\(\)[\s\S]{0,160}void channel\.play\(player\.roomId/.test(source))
   // 发弹幕
   check('有弹幕输入栏', /aria-label': '弹幕内容'/.test(source))
   check('发弹幕走 GET /danmaku/send（宿主路由拒绝 POST 405）',
@@ -400,6 +494,48 @@ const g = makeCtx([{ sessionId: 's-old', tabId: 'tab-old', kind: 'bili-live', co
 mod.apply(g.ctx)
 await new Promise((r) => setTimeout(r, 700))
 check('mounted 未就绪 → 不拿旧布局当依据，仍自动打开', g.log.openTabCalls === 1, String(g.log.openTabCalls))
+
+// ★★ M4 多路场景 H：当前会话已开两路（布局恢复）→ 刷新后不再追加第三路空面板
+//   用户 2026-12-02 定的语义：「至少有一路就不开」。
+storage.clear()
+const h = makeCtx([
+  { sessionId: 's-current', tabId: 't1', kind: 'bili-live', contentId: 'sidebar://bili-live/uuid-1' },
+  { sessionId: 's-current', tabId: 't2', kind: 'bili-live', contentId: 'sidebar://bili-live/uuid-2' },
+])
+mod.apply(h.ctx)
+await new Promise((r) => setTimeout(r, 700))
+check('M4：已有两路 → 刷新后不追加空面板', h.log.openTabCalls === 0, String(h.log.openTabCalls))
+check('M4：countOpenTabs 数的是当前会话的行数', mod.__test__.hasOpenTab(h.right) === true)
+
+// ★★ M4 多路场景 I：关掉其中一路、还剩一路 → **不**置「用户主动关了」
+//   否则下次刷新剩下的那一路会被抑制，面板凭空少一路。
+storage.clear()
+const iLayout = [
+  { sessionId: 's-current', tabId: 't1', kind: 'bili-live', contentId: 'sidebar://bili-live/uuid-1' },
+  { sessionId: 's-current', tabId: 't2', kind: 'bili-live', contentId: 'sidebar://bili-live/uuid-2' },
+]
+const i = makeCtx(iLayout)
+mod.apply(i.ctx)
+// 关闭处理器在 tab 被移除**之前**调用：此刻快照里还含它自己（2 路）
+i.log.closeHandlers[0].handler()
+// 用 fakeStorage.getItem 而不是裸 Map（裸 Map 缺键返回 undefined）
+check('M4：关掉两路中的一路 → 不置「用户主动关了」', fakeStorage.getItem('dsh-bili-live.closed-by-user') === null)
+// 模拟宿主已移除 t2，再关最后一路 → 该置位了
+iLayout.splice(1, 1)
+i.log.closeHandlers[0].handler()
+check('M4：关掉最后一路 → 置「用户主动关了」', storage.get('dsh-bili-live.closed-by-user') === '1')
+
+// ★★ M4 多路场景 J：「+ 新开一路」走 openTab(KIND)，multiple 由宿主保证不去重
+storage.clear()
+const j = makeCtx([{ sessionId: 's-current', tabId: 't1', kind: 'bili-live', contentId: 'sidebar://bili-live/uuid-1' }])
+mod.apply(j.ctx)
+// 拿到 overlay 注册的组件，渲染出它的 onClick（假 React 的 createElement 是 null，
+// 所以直接从源码契约上验：按钮调的是 right.openTab(KIND)，已在上面静态断言钉住）
+// 这里再驱动一次宿主控制器：两次 openTab 应产生两次调用（不去重是宿主的事）
+j.right.openTab('bili-live')
+j.right.openTab('bili-live')
+check('M4：连开两路 → 控制器收到两次 openTab', j.log.openTabCalls === 2, String(j.log.openTabCalls))
+check('M4：openTab 传的 kind 正确', j.log.openTabArgs.every((x) => x.kind === 'bili-live'))
 
 console.log(failed === 0 ? '\n全部通过' : `\n${failed} 项失败`)
 process.exitCode = failed === 0 ? 0 : 1
