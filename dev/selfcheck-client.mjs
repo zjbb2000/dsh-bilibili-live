@@ -407,8 +407,8 @@ console.log('M4 多路（返工：tab 内宫格）：静态契约')
   check('源码里不再有模块级 const danmaku 单例', !/^    const danmaku = \{/m.test(source))
   check('hls.js 加载器是模块级共享（不是每路各加载一次）', /^    let hlsLoading = null$/m.test(source))
   check('HEVC 探测结果模块级缓存（各路共享）', /^    let hevcSupportedCache$/m.test(source))
-  check('有音量滑块（每路独立音量）', /aria-label': '这一路的音量'/.test(source))
-  check('volumechange 回写 player.volume（原生控制条的调整不被吞）', /addEventListener\('volumechange'/.test(source))
+  check('不再有外置音量滑块（用户 2026-12-02：用 <video controls> 自带的）', !/'aria-label': '这一路的音量'/.test(source))
+  check('volumechange 仍回写 player.volume（原生控制条的调整在重 attach 后不被吞）', /addEventListener\('volumechange'/.test(source))
   check('「+ 新开一路」在工具栏，调 addCell 加一格（不是 openTab 新页面）',
     /\+ 新开一路/.test(source) && /onClick: addCell/.test(source) && !/right\.openTab\(KIND\)[\s\S]{0,200}新开一路/.test(source))
   check('每格有「×」关掉自己', /'aria-label': '关掉这一路'/.test(source) && /onClose\(cell\.id\)/.test(source))
@@ -491,15 +491,29 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
   check('有弹幕输入栏', /aria-label': '弹幕内容'/.test(source))
   check('发弹幕走 GET /danmaku/send（宿主路由拒绝 POST 405）',
     /apiGet\('\/danmaku\/send'/.test(source) && !/apiPost/.test(source))
-  check('未登录时禁用弹幕输入栏', /disabled: !login\.isLogin/.test(source))
+  // 紧凑布局：未登录时**不渲染**发弹幕输入栏（而不是渲染一个禁用的）；
+  // 多宫格里只在**当前路**（active）那一格显示，其它格不盖画面
+  check('未登录时不渲染弹幕输入栏；多宫格只在当前格显示',
+    /hasRoom && login\.isLogin && active && h\('div'/.test(source))
   check('发弹幕失败不清空草稿（§5.8）',
     /失败不清空草稿/.test(source) && !/setDmInput\(''\)[\s\S]{0,80}catch/.test(source))
-  // 布局（M4 返工）：登录在容器工具栏；画质/编码/音量在每格
-  check('工具栏有布局选择 / 新开一路 / 登录',
-    /── 工具栏：布局 \/ 新开一路 \/ 登录 ──/.test(source) &&
+  // 紧凑布局（用户 2026-12-02）：工具栏 = 布局 / 新开一路 / 编码 / 登录
+  check('工具栏有布局选择 / 新开一路 / 编码 / 登录',
+    /── 工具栏：布局 \/ 新开一路 \/ 编码 \/ 登录 ──/.test(source) &&
     /onClick: onLogin/.test(source) && /onClick: onLogout/.test(source))
-  check('每格有画质 / 编码 / 音量三个控件',
-    /\/\/ 画质 \/ 编码 \/ 音量[\s\S]{0,800}'aria-label': '画质'[\s\S]{0,800}'aria-label': '编码'[\s\S]{0,800}'aria-label': '这一路的音量'/.test(source))
+  check('编码在工具栏统一生效（aria-label 写明"所有格子统一"）',
+    /'aria-label': '编码（所有格子统一）'/.test(source))
+  check('改编码对所有在播格子重取流',
+    /function onCodec\(value\)[\s\S]{0,400}for \(const c of cellsRef\.current\.list\)[\s\S]{0,200}c\.channel\.play\(/.test(source))
+  check('画质是画面右上角的菜单（qualityMenu），不是布局行里的 select',
+    /function qualityMenu\(/.test(source) && /qualityMenu\(\{[\s\S]{0,200}onPick: onQuality/.test(source))
+  check('画质菜单显示实际到手档位（stream.qn），请求与实际不一致时标 ⚠',
+    /const shownQn = ui\.stream \? ui\.stream\.qn : qn/.test(source) && /\(limited \? '⚠ ' : ''\)/.test(source))
+  check('格子 overflow:hidden（溢出裁在格内，不压相邻格子）', /overflow: 'hidden',\s*\/\/ ★ 多宫格/.test(source))
+  check('画面 minHeight:0（占满格子剩下高度）', /S\.stage, minHeight: 0, flex: '1 1 auto'/.test(source))
+  check('底部信息条浮在画面内部（absolute），不占布局', /底部信息条（浮在画面内部/.test(source) && /position: 'absolute', left: 0, right: 0, bottom: 40, zIndex: 2/.test(source))
+  check('底部条给原生控制条留出 40px', /bottom: 40, zIndex: 2/.test(source))
+  check('源码里不再有外置音量滑块（用 <video controls> 自带的）', !/'aria-label': '这一路的音量'/.test(source))
   check('登录对话框有主题色与遮罩', /loginDialog && h\('div'/.test(source) && /background: 'rgba\(0,0,0,\.6\)'/.test(source))
 }
 

@@ -1200,8 +1200,15 @@ window.__ModuleLoader__.load({
      *     所以关掉再开不会丢，切停靠 / 切会话 keepMounted 时 hls 不重建；
      *   - 这个组件**卸载**时（被关掉、或整个面板卸载）才真正停流；
      *   - 不可见就停：父级传 `visible`，格子只管自己那一路。
+     *
+     * 紧凑布局（用户 2026-12-02 要求）：
+     *   - 画质：画面右上角的小菜单（和弹幕开关并排），不占布局行；
+     *   - 编码：**容器级**，所有格子统一生效（`codec` 从父级传进来）；
+     *   - 音量：用 `<video controls>` 自带的，不再外置滑块；
+     *   - 状态 / 发弹幕：压到画面**内部**的底部条里，不占格子高度。
+     *     这样多宫格时画面不被下面几行挤没，底部弹幕也不被相邻格子遮挡。
      */
-    function ChannelCell({ cell, visible, active, onActivate, onClose, login, onSendDanmaku }) {
+    function ChannelCell({ cell, visible, active, onActivate, onClose, login, onSendDanmaku, codec, onCodec, hevcOff }) {
       const { channel, dm } = cell
       const { player } = channel
       const { danmaku } = dm
@@ -1214,12 +1221,10 @@ window.__ModuleLoader__.load({
       const [dmInput, setDmInput] = React.useState('')
       const [dmSending, setDmSending] = React.useState(false)
       const [dmSendError, setDmSendError] = React.useState('')
+      const [qnMenu, setQnMenu] = React.useState(false)   // 画质菜单开合
 
       React.useEffect(() => player.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [player])
       React.useEffect(() => danmaku.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [danmaku])
-
-      const codec = typeof ui.effectiveCodec === 'number' ? ui.effectiveCodec : 0
-      const hevcOff = ui.hevcBlocked || ui.hevcSupported === false
 
       // video 元素挂到这一路的 player 上；卸载时才销毁播放器
       React.useEffect(() => {
@@ -1307,32 +1312,8 @@ window.__ModuleLoader__.load({
       function onQuality(value) {
         const next = Number(value)
         setQn(next)
+        setQnMenu(false)
         if (player.roomId) void channel.play(player.roomId, next, codec)
-      }
-
-      function onCodec(value) {
-        const next = Number(value)
-        if (next === 1 && hevcOff) {
-          setInputError('')
-          player.addNote(ui.hevcBlocked
-            ? '本路 HEVC 解码失败过，请换一台设备或重开面板再试'
-            : '本机 MSE 不支持 HEVC，只能使用 AVC')
-          return
-        }
-        if (next === codec) return
-        if (player.roomId) {
-          void channel.play(player.roomId, qn, next)
-          return
-        }
-        player.codec = next
-        player.emit({ effectiveCodec: next, note: null })
-      }
-
-      function onVolume(value) {
-        const next = Math.min(1, Math.max(0, Number(value)))
-        player.volume = next
-        if (player.video) player.video.volume = next
-        player.emit({ volume: next })
       }
 
       /** 发弹幕走父级的（登录态在父级），发到这一路的房间。 */
@@ -1365,21 +1346,47 @@ window.__ModuleLoader__.load({
       const playing = ui.status === 'playing' || ui.status === 'buffering' || ui.status === 'paused'
       const blocking = !playing
       const showChip = ui.status === 'buffering' || ui.status === 'reloading'
+      const hasRoom = Boolean(ui.room || player.roomId || (ui.status !== 'idle' && ui.status !== 'offline'))
+      // 画质菜单里显示"实际到手"的那一档（stream.qn），不是用户请求的 —— accept_qn 会谎报
+      const shownQn = ui.stream ? ui.stream.qn : qn
 
+      /**
+       * 格子的布局（紧凑版）：
+       *
+       *   ┌──────────────────────────────┐
+       *   │ [房间号] [播放] [停止] [×]   │  ← 工具行，一行
+       *   ├──────────────────────────────┤
+       *   │                     [画质▾][弹幕 开] │  ← 画质菜单 + 弹幕开关，浮在画面右上角
+       *   │           <video>            │
+       *   │  ┌────────────────────────┐  │
+       *   │  │ 标题 · 状态 · 弹幕状态 │  │  ← 底部信息条，浮在画面内部（半透明）
+       *   │  │ [发弹幕…]        [发送]│  │  ← 发弹幕，也在画面内部底部
+       *   │  └────────────────────────┘  │
+       *   └──────────────────────────────┘
+       *
+       * 画面占满格子剩下的全部高度（minHeight:0），信息条和发弹幕**不占布局空间**
+       * —— 这就是"底部弹幕不被相邻格子遮挡"的解法：不是把行往下挤，
+       * 而是让它们浮在画面里面。格子本身 overflow:hidden，任何溢出都被裁在格内。
+       *
+       * 音量用 <video controls> 自带的（用户 2026-12-02：外置音量多余）。
+       * 编码由父级统一控制，所有格子生效（这里不再有编码下拉）。
+       */
       return h('div', {
-        // 整格可点：点一下就把它设为"当前路"（发弹幕 / 工具栏作用对象）
+        // 整格可点：点一下就把它设为"当前路"
         onClick: () => onActivate(cell.id),
         style: {
-          display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, minHeight: 0,
-          padding: 4, boxSizing: 'border-box', position: 'relative',
-          border: active ? '1px solid var(--dsw-alias-brand-primary)' : '1px solid transparent',
+          display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, minHeight: 0,
+          padding: 3, boxSizing: 'border-box', position: 'relative',
+          overflow: 'hidden',   // ★ 多宫格时任何溢出都裁在格内，不会压到相邻格子
+          border: active ? '1px solid var(--dsw-alias-brand-primary)' : '1px solid var(--dsw-alias-border-l1)',
           borderRadius: 4,
+          background: 'var(--dsw-alias-bg-layer-2)',
         },
       },
-        // 工具行：房间号 / 播放 / 停止 / 关闭
-        h('div', { style: S.row },
+        // 工具行：房间号 / 播放 / 停止 / 关闭（压成一行，高度 22）
+        h('div', { style: { ...S.row, gap: 3, flex: '0 0 auto' } },
           h('input', {
-            style: inputError ? S.inputBad : { ...S.input, minWidth: 40, height: 24 },
+            style: inputError ? S.inputBad : { ...S.input, minWidth: 30, height: 22, padding: '0 6px' },
             value: roomInput,
             placeholder: '房间号',
             'aria-label': 'B 站直播间房间号',
@@ -1388,121 +1395,188 @@ window.__ModuleLoader__.load({
             onKeyDown: (e) => { if (e.key === 'Enter') void onStart() },
           }),
           h('button', {
-            style: { ...S.btn, height: 24, padding: '0 8px' }, onClick: (e) => { e.stopPropagation(); onStart() },
-            disabled: ui.status === 'resolving',
-          }, ui.status === 'resolving' ? '取流中' : '播放'),
+            style: { ...S.btnPrimary, height: 22, padding: '0 7px' }, onClick: (e) => { e.stopPropagation(); onStart() },
+            disabled: ui.status === 'resolving', title: '播放',
+          }, ui.status === 'resolving' ? '…' : '播放'),
           h('button', {
-            style: { ...S.btn, height: 24, padding: '0 6px' },
+            style: { ...S.btn, height: 22, padding: '0 6px' }, title: '停止',
             onClick: (e) => { e.stopPropagation(); onStop() },
             disabled: ui.status === 'idle' && !player.roomId,
           }, '停止'),
           h('button', {
-            style: { ...S.btn, height: 24, padding: '0 6px' }, title: '关掉这一路',
+            style: { ...S.btn, height: 22, padding: '0 6px' }, title: '关掉这一路',
             onClick: (e) => { e.stopPropagation(); onClose(cell.id) },
             'aria-label': '关掉这一路',
           }, '×'),
         ),
-        inputError && h('div', { style: S.err, role: 'alert' }, inputError),
+        inputError && h('div', { style: { ...S.err, fontSize: 10 }, role: 'alert' }, inputError),
 
-        // 画质 / 编码 / 音量
-        h('div', { style: { ...S.row, gap: 4 } },
-          h('select', {
-            style: { ...S.select, height: 24, flex: '1 1 auto', minWidth: 56 }, value: String(qn), 'aria-label': '画质',
-            onClick: (e) => e.stopPropagation(),
-            onChange: (e) => onQuality(e.target.value),
-          }, QN_CHOICES.map(([value, label]) =>
-            h('option', { key: value, value: String(value) }, label + ' ' + value))),
-          h('select', {
-            style: { ...S.select, height: 24, flex: '1 1 auto', minWidth: 48 }, value: String(codec), 'aria-label': '编码',
-            onClick: (e) => e.stopPropagation(),
-            onChange: (e) => onCodec(e.target.value),
-          },
-            h('option', { value: '0' }, 'AVC'),
-            h('option', { value: '1', disabled: hevcOff },
-              hevcOff ? (ui.hevcBlocked ? 'HEVC(已失败)' : 'HEVC(不支持)') : 'HEVC')),
-          h('input', {
-            type: 'range', min: 0, max: 1, step: 0.05,
-            value: String(typeof ui.volume === 'number' ? ui.volume : player.volume),
-            'aria-label': '这一路的音量', title: '这一路的音量',
-            onClick: (e) => e.stopPropagation(),
-            onChange: (e) => onVolume(e.target.value),
-            style: { width: 48, height: 20 },
-          }),
-        ),
-
-        // 画面
-        h('div', { style: { ...S.stage, minHeight: 80, flex: '1 1 auto' } },
+        // ── 画面区：占满格子剩下的全部高度 ──
+        h('div', { style: { ...S.stage, minHeight: 0, flex: '1 1 auto' } },
           h('video', {
             ref: videoRef, style: S.video, controls: true, playsInline: true,
             'aria-label': '直播间画面',
             onClick: (e) => e.stopPropagation(),
           }),
-          showChip && h('div', { style: S.chip }, statusText),
+          // 弹幕 canvas 容器（只到画面底部信息条之上，避免被信息条盖住）
           h('div', {
             ref: layerRef,
             style: { position: 'absolute', inset: 0, zIndex: 1, pointerEvents: 'none', overflow: 'hidden' },
             'aria-hidden': 'true',
           }),
+
+          // 右上角：弹幕开关 + 画质菜单（并排，都不吃控制条）
           danmakuToggle(ui, () => dm.setDanmakuEnabled(!ui.danmakuEnabled, player)),
+          qualityMenu({
+            open: qnMenu, qn: shownQn, requested: qn,
+            onToggle: () => setQnMenu((v) => !v),
+            onPick: onQuality,
+          }),
+
+          showChip && h('div', { style: S.chip }, statusText),
+
+          // 阻塞态遮罩（取流中 / 出错 / 未开播）
           blocking && h('div', { style: S.overlay },
             h('div', { style: S.overlayCard },
-              h('div', null, statusText),
-              ui.error && h('div', { style: { marginTop: 6, color: '#ffb4b4' } }, String(ui.error)),
+              h('div', { style: { fontSize: 12 } }, statusText),
+              ui.error && h('div', { style: { marginTop: 6, color: '#ffb4b4', fontSize: 11 } }, String(ui.error)),
               ui.status === 'error' && ui.retryable && h('button', {
-                style: { ...S.btn, marginTop: 8 },
+                style: { ...S.btn, marginTop: 8, height: 24 },
                 onClick: (e) => { e.stopPropagation(); onRetry() },
               }, '重新取流'),
               ui.status === 'unauthenticated' && h('button', {
-                style: { ...S.btn, marginTop: 8 },
+                style: { ...S.btn, marginTop: 8, height: 24 },
                 onClick: () => { window.location.reload() },
               }, '刷新页面'),
             )),
-        ),
 
-        // 标题 + 状态（压成两行，窄格里不占太多）。
-        // 空格子（没在播）不渲染这些行 —— 9 宫格时每格只有两百多像素高，
-        // 一排"未开始 / 弹幕 未开始 / 发弹幕…"会把画面挤到看不见。
-        (ui.room || player.roomId || (ui.status !== 'idle' && ui.status !== 'offline')) && h('div', null,
-          ui.room && ui.room.title && h('div', { style: S.title, title: ui.room.title },
-            (ui.room.live ? '● ' : '○ ') + ui.room.title),
-          h('div', { style: S.row, role: 'status', 'aria-live': 'polite' },
-            h('span', { style: S.meta }, statusText),
-            ui.stream && h('span', { style: S.meta },
-              ' · ' + ui.stream.qnLabel + '(' + ui.stream.qn + ')' +
-              ' · ' + ui.stream.codec.toUpperCase() +
-              (ui.stream.media ? ' · ' + ui.stream.media.width + '×' + ui.stream.media.height : '')),
-          ),
-          h('div', { style: S.row, 'aria-live': 'polite' },
-            h('span', { style: S.meta }, '弹幕'),
-            h('span', { style: danmakuStatusStyle(ui.danmakuStatus) }, danmakuStatusText(ui.danmakuStatus)),
-            ui.watched && h('span', { style: S.meta }, ' · ' + ui.watched),
-            ui.danmakuDetail && h('span', { style: S.meta }, ' · ' + ui.danmakuDetail),
-          ),
-          ui.note && h('div', { style: S.warn }, ui.note),
-        ),
-
-        // 发弹幕（登录后在格内发，发到这一路的房间）；同样只在有房间时出现
-        (player.roomId || login.isLogin) && h('div', { style: { ...S.row, gap: 4 } },
-          h('input', {
-            style: { ...S.input, flex: '1 1 auto', minWidth: 40, height: 24 },
-            value: dmInput,
-            placeholder: login.isLogin ? '发弹幕…（回车发送）' : '登录后可发弹幕',
-            'aria-label': '弹幕内容',
-            disabled: !login.isLogin || dmSending,
-            maxLength: 100,
+          // ── 底部信息条（浮在画面内部，半透明黑底白字，不占布局） ──
+          // 有房间时才显示；单行放 标题 · 状态 · 弹幕状态，hover 展开细节。
+          hasRoom && h('div', {
+            style: {
+              // 底部留出原生控制条的高度（约 40px），不盖住它
+              position: 'absolute', left: 0, right: 0, bottom: 40, zIndex: 2,
+              padding: '3px 8px', boxSizing: 'border-box',
+              background: 'linear-gradient(transparent, rgba(0,0,0,.72) 40%, rgba(0,0,0,.72))',
+              color: '#fff', fontSize: 11, lineHeight: 1.35,
+              pointerEvents: 'none',
+              display: 'flex', flexDirection: 'column', gap: 2,
+            },
             onClick: (e) => e.stopPropagation(),
-            onChange: (e) => { setDmInput(e.target.value); if (dmSendError) setDmSendError('') },
-            onKeyDown: (e) => { if (e.key === 'Enter') void onSend() },
-          }),
-          h('button', {
-            style: { ...S.btnPrimary, flex: '0 0 auto', height: 24, padding: '0 8px' },
-            onClick: (e) => { e.stopPropagation(); onSend() },
-            disabled: !login.isLogin || dmSending || !dmInput.trim(),
-          }, dmSending ? '发送中' : '发送'),
+          },
+            ui.room && ui.room.title && h('div', {
+              style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 },
+              title: ui.room.title,
+            }, (ui.room.live ? '● ' : '○ ') + ui.room.title),
+            h('div', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+              statusText +
+              (ui.stream ? ' · ' + ui.stream.qnLabel + '(' + ui.stream.qn + ') · ' + ui.stream.codec.toUpperCase() +
+                (ui.stream.media ? ' · ' + ui.stream.media.width + '×' + ui.stream.media.height : '') : '') +
+              ' · 弹幕 ' + danmakuStatusText(ui.danmakuStatus) +
+              (ui.watched ? ' · ' + ui.watched : '') +
+              (ui.danmakuDetail ? ' · ' + ui.danmakuDetail : '')),
+            ui.note && h('div', { style: { color: '#ffd28a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: ui.note }, ui.note),
+          ),
+
+          // ── 发弹幕（浮在画面内部、控制条之上） ──
+          // 只在**当前路**（active）且有房间 + 登录时出现：多宫格里每个格子都放
+          // 一个输入框会把画面盖满；只有用户点选的那一格才需要发弹幕。
+          hasRoom && login.isLogin && active && h('div', {
+            style: {
+              position: 'absolute', left: 6, right: 6, bottom: 40 + 46, zIndex: 3,
+              display: 'flex', gap: 4,
+              pointerEvents: 'none',
+            },
+            onClick: (e) => e.stopPropagation(),
+          },
+            h('input', {
+              style: {
+                ...S.input, flex: '1 1 auto', minWidth: 0, height: 22, padding: '0 6px',
+                background: 'rgba(0,0,0,.55)', color: '#fff', borderColor: 'rgba(255,255,255,.35)',
+                fontSize: 11, pointerEvents: 'auto',
+              },
+              value: dmInput,
+              placeholder: '发弹幕…（回车发送）',
+              'aria-label': '弹幕内容',
+              disabled: dmSending,
+              maxLength: 100,
+              onChange: (e) => { setDmInput(e.target.value); if (dmSendError) setDmSendError('') },
+              onKeyDown: (e) => { if (e.key === 'Enter') void onSend() },
+            }),
+            h('button', {
+              style: { ...S.btnPrimary, flex: '0 0 auto', height: 22, padding: '0 8px', pointerEvents: 'auto' },
+              onClick: () => onSend(),
+              disabled: dmSending || !dmInput.trim(),
+            }, dmSending ? '…' : '发送'),
+          ),
         ),
-        dmSendError && h('div', { style: S.err, role: 'alert' }, dmSendError),
+        // 发送错误压在画面顶部（不挡底部）
+        dmSendError && h('div', { style: { ...S.err, fontSize: 10, position: 'absolute', top: 26, left: 6, zIndex: 4, background: 'rgba(0,0,0,.6)', padding: '1px 6px', borderRadius: 3 } , role: 'alert' }, dmSendError),
       )
     }
+
+    /**
+     * 画质菜单：画面右上角的小按钮，点开才展开选项。
+     *
+     * 不用原生 `<select>` —— 原生 select 在多宫格窄格里占一整行，而且样式跟
+     * 画面上的浮层不搭。这里用两颗绝对定位的按钮 + 一个浮层列表，
+     * `pointerEvents:'auto'`（画面容器本身是 none 的），不挡 `<video controls>`。
+     *
+     * `qn` 显示"实际到手"那一档（stream.qn），`requested` 才是用户请求的：
+     * 两者不一致时按钮上标一个「⚠」，并在菜单里说明"请求 X 实际 Y"。
+     */
+    function qualityMenu({ open, qn, requested, onToggle, onPick }) {
+      const label = (QN_LABEL_OF(qn) || String(qn))
+      const limited = requested !== qn
+      return h('div', {
+        style: { position: 'absolute', top: 8, right: 76, zIndex: 3, pointerEvents: 'auto' },
+        onClick: (e) => e.stopPropagation(),
+      },
+        h('button', {
+          style: {
+            height: 22, padding: '0 8px', borderRadius: 999, cursor: 'pointer',
+            border: '1px solid rgba(255,255,255,.35)',
+            background: 'rgba(0,0,0,.62)', color: '#fff',
+            font: '11px/1 system-ui, -apple-system, sans-serif',
+          },
+          onClick: onToggle,
+          'aria-expanded': open ? 'true' : 'false',
+          'aria-label': '画质',
+          title: limited ? '画质受限：请求 ' + requested + '，实际到手 ' + qn : '画质',
+        }, (limited ? '⚠ ' : '') + label + ' ▾'),
+        open && h('div', {
+          style: {
+            // 右对齐到按钮、向左展开；窄格里即使左边被裁，右对齐的选项文字仍可读
+            position: 'absolute', top: 26, right: 0, width: 112,
+            background: 'rgba(20,20,20,.94)', borderRadius: 6, padding: 4,
+            border: '1px solid rgba(255,255,255,.18)',
+            display: 'flex', flexDirection: 'column', gap: 2,
+          },
+        },
+          QN_CHOICES.map(([value, name]) =>
+            h('button', {
+              key: value,
+              style: {
+                height: 24, padding: '0 8px', cursor: 'pointer', textAlign: 'right',
+                border: 'none', borderRadius: 4,
+                background: value === qn ? 'rgba(255,255,255,.18)' : 'transparent',
+                color: value === qn ? '#fff' : 'rgba(255,255,255,.8)',
+                font: '11px/1 system-ui, -apple-system, sans-serif',
+                whiteSpace: 'nowrap',
+              },
+              onClick: () => onPick(String(value)),
+            }, name + ' ' + value + (value === qn ? ' ✓' : ''))),
+          limited && h('div', {
+            style: { color: '#ffd28a', fontSize: 10, padding: '4px 6px 2px', lineHeight: 1.3, textAlign: 'right' },
+          }, '请求 ' + requested + ' 实际 ' + qn),
+        ),
+      )
+    }
+    function QN_LABEL_OF(qn) {
+      const row = QN_CHOICES.find(([value]) => value === qn)
+      return row ? row[1] : ''
+    }
+
 
     /**
      * 容器：一个 tab 里放 N 个格子（自定义宫格，最多 9 格）。
@@ -1657,29 +1731,63 @@ window.__ModuleLoader__.load({
       // 每格平分高度 —— 否则用户选单路时第二格会消失。
       const single = cells.length === 1
 
+      /**
+       * 编码（容器级，所有格子统一生效；用户 2026-12-02 要求）。
+       *
+       * 真相来源只有一个：`codec` 这个 state。改它时对**所有在播的格子**用新编码
+       * 重取流；还没起播的格子下次 play() 自然用它。
+       *
+       * 置灰条件：本机 MSE 不支持 HEVC（会话级探测结论），或任何一格已经 HEVC
+       * 解码失败过（保守：只要有一格失败，就统一劝退，避免别的格再撞一次）。
+       */
+      const [codec, setCodec] = React.useState(0)
+      const hevcOff = hevcSupportedCache === false || cells.some((c) => c.channel.player.hevcBlocked)
+      function onCodec(value) {
+        const next = Number(value)
+        if (next === codec) return
+        if (next === 1 && hevcOff) return
+        setCodec(next)
+        for (const c of cellsRef.current.list) {
+          if (c.channel.player.roomId) {
+            void c.channel.play(c.channel.player.roomId, c.channel.player.qn || 10000, next)
+          } else {
+            c.channel.player.codec = next
+          }
+        }
+      }
+
       return h('div', { style: S.root },
-        // ── 工具栏：布局 / 新开一路 / 登录 ──
+        // ── 工具栏：布局 / 新开一路 / 编码 / 登录 ──
         h('div', { style: S.row },
           h('select', {
-            style: S.select, value: String(cols), 'aria-label': '宫格布局',
+            style: { ...S.select, height: 26 }, value: String(cols), 'aria-label': '宫格布局',
             onChange: (e) => onLayout(e.target.value),
           }, LAYOUT_CHOICES.map(([value, label]) =>
             h('option', { key: value, value: String(value) }, label))),
           h('button', {
-            style: S.btnPrimary, onClick: addCell,
+            style: { ...S.btnPrimary, height: 26 }, onClick: addCell,
             disabled: cells.length >= MAX_CELLS,
             title: cells.length >= MAX_CELLS ? '最多 9 路' : '再开一路，同时监控',
           }, '+ 新开一路'),
-          h('span', { style: S.meta }, cells.length + ' / ' + MAX_CELLS + ' 路'),
+          h('span', { style: S.meta }, cells.length + '/' + MAX_CELLS),
           h('span', { style: { flex: '1 1 auto' } }),
+          // 编码：统一对所有格子生效
+          h('select', {
+            style: { ...S.select, height: 26 }, value: String(codec), 'aria-label': '编码（所有格子统一）',
+            title: '编码 —— 对所有格子统一生效',
+            onChange: (e) => onCodec(e.target.value),
+          },
+            h('option', { value: '0' }, 'AVC'),
+            h('option', { value: '1', disabled: hevcOff },
+              hevcOff ? (hevcSupportedCache === false ? 'HEVC(不支持)' : 'HEVC(已失败)') : 'HEVC')),
           login.isLogin
             ? h('button', {
-                style: { ...S.btn, padding: '0 8px' },
+                style: { ...S.btn, height: 26, padding: '0 8px' },
                 onClick: onLogout,
                 title: '已登录：' + login.uname + '，点击退出',
               }, login.uname ? login.uname.slice(0, 6) : '已登录')
             : h('button', {
-                style: { ...S.btnPrimary, padding: '0 8px' },
+                style: { ...S.btnPrimary, height: 26, padding: '0 8px' },
                 onClick: onLogin,
                 title: '扫码登录后可看原画、发弹幕',
               }, '登录'),
@@ -1706,6 +1814,7 @@ window.__ModuleLoader__.load({
             onActivate: setActiveId,
             onClose: removeCell,
             onSendDanmaku: sendDanmaku,
+            codec: codec,
           })),
         ),
 
