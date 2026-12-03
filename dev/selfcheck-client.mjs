@@ -523,8 +523,13 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
   //   正确做法是把引导语放进格子自己的遮罩（S.overlay，居中、pointerEvents:none）。
   check('不得有空态浮层（会压住工具行和画质按钮）',
     !/position: 'absolute', left: 8, right: 8, top: 48/.test(source) && !/S\.empty/.test(source))
-  check('空态引导在格子遮罩里（status idle && !hasRoom）',
-    /ui\.status === 'idle' && !hasRoom[\s\S]{0,300}输入房间号开始观看/.test(source))
+  // ★ 用户 2026-12-03：删掉画面上的四行引导文字；引导只留在输入框 placeholder
+  check('画面遮罩里没有引导语（输入房间号开始观看 / 例如6 / 未登录 / 新开一路）',
+    !/输入房间号开始观看/.test(source) && !/例如 6，然后点「播放」/.test(source) &&
+    !/未登录最高 250（超清），原画需要登录。/.test(source) &&
+    !/点上方「\+ 新开一路」可同时看多路，最多 9 路。/.test(source))
+  check('房间号输入栏 placeholder 是「输入房间号，点击播放开始观看」',
+    /placeholder: '输入房间号，点击播放开始观看'/.test(source))
   // ★ 单路占满的另一半：格子根节点必须 flex:'1 1 auto'。父容器 flex column 里
   //   不写这行，格子只按内容高度撑，画面永远差一截（用户 2026-12-02 截图）。
   check('格子根节点 flex:1 1 auto（单路才占满高度）',

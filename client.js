@@ -1392,7 +1392,7 @@ window.__ModuleLoader__.load({
           h('input', {
             style: inputError ? S.inputBad : { ...S.input, minWidth: 30, height: 22, padding: '0 6px' },
             value: roomInput,
-            placeholder: '房间号',
+            placeholder: '输入房间号，点击播放开始观看',
             'aria-label': 'B 站直播间房间号',
             onClick: (e) => e.stopPropagation(),
             onChange: (e) => { setRoomInput(e.target.value); if (inputError) setInputError('') },
@@ -1442,19 +1442,9 @@ window.__ModuleLoader__.load({
           // 阻塞态遮罩（取流中 / 出错 / 未开播）
           blocking && h('div', { style: S.overlay },
             h('div', { style: S.overlayCard },
-              // 空格子（还没有房间号、也没在播）：这里就是引导语应该待的地方 ——
-              // 居中在画面里、不吃指针事件，不会像浮层那样压住工具行和画质按钮
-              // （用户 2026-12-02 截图反馈"默认单窗口前端展示错乱"）。
-              ui.status === 'idle' && !hasRoom
-                ? h('div', { style: { lineHeight: 1.7, maxWidth: 320 } },
-                    h('div', { style: { fontSize: 13, marginBottom: 4 } }, '输入房间号开始观看'),
-                    h('div', { style: { fontSize: 11, opacity: 0.8 } },
-                      '例如 6，然后点「播放」。'),
-                    h('div', { style: { fontSize: 11, opacity: 0.8, marginTop: 4 } },
-                      '未登录最高 250（超清），原画需要登录。'),
-                    h('div', { style: { fontSize: 11, opacity: 0.8, marginTop: 4 } },
-                      '点上方「+ 新开一路」可同时看多路，最多 9 路。'))
-                : h('div', { style: { fontSize: 12 } }, statusText),
+              // 空态不再显示引导语：房间号输入栏自己的 placeholder 已经说清楚了
+              // （用户 2026-12-03 要求删掉画面上的那四行文字）。这里只显示状态。
+              h('div', { style: { fontSize: 12 } }, statusText),
               ui.error && h('div', { style: { marginTop: 6, color: '#ffb4b4', fontSize: 11 } }, String(ui.error)),
               ui.status === 'error' && ui.retryable && h('button', {
                 style: { ...S.btn, marginTop: 8, height: 24 },
