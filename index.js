@@ -202,7 +202,7 @@ export async function apply(ctx) {
 
         // ── 健康检查：不鉴权，便于排查（不返回任何凭据或流地址）──
         if (route === '/ping') {
-          return json({ ok: true, version: '0.5.5', at: Date.now(), origin: originOf(ctx) })
+          return json({ ok: true, version: '0.5.6', at: Date.now(), origin: originOf(ctx) })
         }
 
         /**

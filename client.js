@@ -1411,6 +1411,12 @@ window.__ModuleLoader__.load({
       const [compact, setCompact] = React.useState(false)
       /** 紧凑模式下「⋯」点开的面板 */
       const [panelOpen, setPanelOpen] = React.useState(false)
+      /**
+       * 画面悬停（用户 2026-12-03：信息条移到画面顶部黑色区域，
+       * 鼠标悬停播放器时才出现，其他时候隐藏 —— 否则会挡住原生控制条的
+       * 音量/全屏/菜单按钮）。
+       */
+      const [hovered, setHovered] = React.useState(false)
 
       /** 按格子实测尺寸决定是否紧凑。浮窗拉大/拉小都会重新判。 */
       React.useEffect(() => {
@@ -1654,17 +1660,22 @@ window.__ModuleLoader__.load({
        *   ┌──────────────────────────────┐
        *   │ [房间号] [播放] [停止] [×]   │  ← 工具行，一行
        *   ├──────────────────────────────┤
-       *   │                     [画质▾][弹幕 开] │  ← 画质菜单 + 弹幕开关，浮在画面右上角
+       *   │ ┌──────────────────┐[画质▾][弹幕 开]│  ← 顶部信息条（悬停才出现）+ 右上角按钮
+       *   │ │ 标题 · 状态 · 弹幕 │        │
+       *   │ └──────────────────┘        │
        *   │           <video>            │
        *   │  ┌────────────────────────┐  │
-       *   │  │ 标题 · 状态 · 弹幕状态 │  │  ← 底部信息条，浮在画面内部（半透明）
-       *   │  │ [发弹幕…]        [发送]│  │  ← 发弹幕，也在画面内部底部
+       *   │  │ [发弹幕…]        [发送]│  │  ← 发弹幕，在画面内部底部
        *   │  └────────────────────────┘  │
        *   └──────────────────────────────┘
        *
        * 画面占满格子剩下的全部高度（minHeight:0），信息条和发弹幕**不占布局空间**
        * —— 这就是"底部弹幕不被相邻格子遮挡"的解法：不是把行往下挤，
        * 而是让它们浮在画面里面。格子本身 overflow:hidden，任何溢出都被裁在格内。
+       *
+       * 信息条在**顶部**且只在悬停时出现（用户 2026-12-03）：
+       * 之前放底部（bottom:40）仍会压住原生控制条的音量/全屏/菜单按钮；
+       * 顶部 + 悬停是唯一既不挡控制条、又保留信息可见性的组合。
        *
        * 音量用 <video controls> 自带的（用户 2026-12-02：外置音量多余）。
        * 编码由父级统一控制，所有格子生效（这里不再有编码下拉）。
@@ -1719,7 +1730,11 @@ window.__ModuleLoader__.load({
         !compact && inputError && h('div', { style: { ...S.err, fontSize: 10 }, role: 'alert' }, inputError),
 
         // ── 画面区：占满格子剩下的全部高度 ──
-        h('div', { style: { ...S.stage, minHeight: compact ? 0 : 120, flex: '1 1 auto' } },
+        h('div', {
+          style: { ...S.stage, minHeight: compact ? 0 : 120, flex: '1 1 auto' },
+          onMouseEnter: () => setHovered(true),
+          onMouseLeave: () => setHovered(false),
+        },
           h('video', {
             ref: videoRef, style: S.video, controls: true, playsInline: true,
             'aria-label': '直播间画面',
@@ -1743,7 +1758,8 @@ window.__ModuleLoader__.load({
             onPick: onQuality,
           }),
 
-          !compact && showChip && h('div', { style: S.chip }, statusText),
+          // 悬停时顶部信息条已经写了完整状态，左上角的小 chip 就收起来，避免叠字
+          !compact && showChip && !hovered && h('div', { style: S.chip }, statusText),
 
           // 阻塞态遮罩（取流中 / 出错 / 未开播）
           blocking && h('div', { style: S.overlay },
@@ -1761,33 +1777,46 @@ window.__ModuleLoader__.load({
               }, '刷新页面'),
             )),
 
-          // ── 底部信息条（浮在画面内部，半透明黑底白字，不占布局） ──
-          // 紧凑模式不显示：9 路时它和发弹幕框会把画面下半截盖掉（用户 2026-12-03 截图）。
-          // 想看这些信息 → 点「⋯」打开面板，那里有完整版本。
-          !compact && hasRoom && h('div', {
+          // ── 顶部信息条（悬停才出现，浮在画面顶部黑色区域，不占布局） ──
+          //
+          // ★ 用户 2026-12-03 截图：信息条原来在底部（bottom:40），仍然压住了
+          //   `<video controls>` 的音量/全屏/菜单按钮。现在改为：
+          //     1. **位置**：贴在画面顶部（top:0），从黑到透明的渐变；
+          //     2. **出现时机**：鼠标悬停在播放器上才显示，移开隐藏 ——
+          //        不悬停时画面完全干净，原生控制条一个像素都不会被挡；
+          //     3. **右侧留白**：右上角有画质/弹幕按钮（约 150px），
+          //        信息条 right 让出这段，避免压住它们。
+          //   紧凑模式依旧不显示（9 路的小格子只留「⋯」）。
+          hovered && !compact && hasRoom && h('div', {
             style: {
-              // 底部留出原生控制条的高度（约 40px），不盖住它
-              position: 'absolute', left: 0, right: 0, bottom: 40, zIndex: 2,
-              padding: '3px 8px', boxSizing: 'border-box',
-              background: 'linear-gradient(transparent, rgba(0,0,0,.72) 40%, rgba(0,0,0,.72))',
+              position: 'absolute', left: 0, right: 150, top: 0, zIndex: 2,
+              padding: '4px 8px 14px', boxSizing: 'border-box',
+              background: 'linear-gradient(rgba(0,0,0,.8), rgba(0,0,0,.45) 55%, transparent)',
               color: '#fff', fontSize: 11, lineHeight: 1.35,
               pointerEvents: 'none',
               display: 'flex', flexDirection: 'column', gap: 2,
             },
             onClick: (e) => e.stopPropagation(),
           },
-            // M5：回放没有直播看门狗；卡住时给一个点得到的手动刷新
-            ui.mode === 'replay' && h('button', {
-              style: {
-                position: 'absolute', right: 6, bottom: 4, zIndex: 3,
-                pointerEvents: 'auto', height: 22, padding: '0 6px', fontSize: 10,
-              },
-              onClick: (e) => { e.stopPropagation(); onRefresh() },
-            }, '刷新回放'),
-            ui.room && ui.room.title && h('div', {
-              style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 },
-              title: ui.room.title,
-            }, (ui.room.live ? '● ' : '○ ') + ui.room.title),
+            // 标题行：回放没有直播看门狗，卡住时给一个点得到的手动刷新
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 } },
+              ui.room && ui.room.title
+                ? h('div', {
+                    style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 },
+                    title: ui.room.title,
+                  }, (ui.room.live ? '● ' : '○ ') + ui.room.title)
+                : h('div', { style: { flex: '1 1 auto' } }),
+              ui.mode === 'replay' && h('button', {
+                style: {
+                  flex: '0 0 auto', pointerEvents: 'auto',
+                  height: 20, padding: '0 6px', borderRadius: 4, cursor: 'pointer',
+                  border: '1px solid rgba(255,255,255,.35)',
+                  background: 'rgba(0,0,0,.5)', color: '#fff',
+                  font: '10px/1 system-ui, -apple-system, sans-serif',
+                },
+                onClick: (e) => { e.stopPropagation(); onRefresh() },
+              }, '刷新回放'),
+            ),
             h('div', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
               statusText +
               (ui.stream && ui.stream.qnLabel

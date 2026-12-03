@@ -787,8 +787,17 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
     /function onVolume\(/.test(source) && /function onToggleMute\(/.test(source))
   check('音量写入同步到 <video>（原生控制条与面板同一个真相）',
     /function onVolume\(value\)[\s\S]{0,300}player\.volume = next[\s\S]{0,200}player\.video\.volume = next/.test(source))
-  check('底部信息条浮在画面内部（absolute），不占布局', /底部信息条（浮在画面内部/.test(source) && /position: 'absolute', left: 0, right: 0, bottom: 40, zIndex: 2/.test(source))
-  check('底部条给原生控制条留出 40px', /bottom: 40, zIndex: 2/.test(source))
+  // ★ 用户 2026-12-03 实测：底部信息条（bottom:40）仍压住原生控制条的音量/全屏/菜单。
+  //   改为「移到画面顶部 + 仅悬停时出现」，并且**不得**再回到 bottom:40。
+  check('信息条移到画面顶部（不再压原生控制条）',
+    /position: 'absolute', left: 0, right: 150, top: 0, zIndex: 2/.test(source) &&
+    !/bottom: 40, zIndex: 2/.test(source))
+  check('信息条只在鼠标悬停播放器时出现',
+    /hovered && !compact && hasRoom/.test(source) &&
+    /onMouseEnter: \(\) => setHovered\(true\)/.test(source) &&
+    /onMouseLeave: \(\) => setHovered\(false\)/.test(source))
+  check('顶部信息条右侧让出 150px（不压画质/弹幕按钮）',
+    /right: 150, top: 0/.test(source))
   check('音量控件只在紧凑面板里（9 路时原生控制条点不着）',
     /compact && panelOpen[\s\S]{0,8000}'aria-label': '这一路的音量'/.test(source))
   check('登录对话框有主题色与遮罩', /loginDialog && h\('div'/.test(source) && /background: 'rgba\(0,0,0,\.6\)'/.test(source))
