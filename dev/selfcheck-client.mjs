@@ -406,6 +406,36 @@ console.log('M5：关注列表分组 / 去重 / 满 9 格（纯函数）')
   check('状态轮询 60s / 列表缓存 10min', FOLLOW_STATUS_TTL === 60000 && FOLLOW_LIST_TTL === 600000)
 }
 
+console.log('M5.3：点主播优先复用空闲播放器 + 直接起播（纯函数）')
+{
+  const { findReusableCell, requestCellPlay } = mod.__test__
+  const mk = (id, roomId) => ({ id, roomInput: roomId || '', channel: { player: { roomId: roomId || '' } } })
+
+  // 初始：第一格空闲 → 复用它（用户要的"默认第一个播放器"）
+  const list1 = [mk('c1', ''), mk('c2', '')]
+  const pick1 = findReusableCell(list1)
+  check('有空格时复用第一格', pick1 && pick1.id === 'c1')
+
+  // 第一格在播、第二格空闲 → 用第二格
+  const pick2 = findReusableCell([mk('c1', '1024'), mk('c2', '')])
+  check('第一格在播时用下一个空格', pick2 && pick2.id === 'c2')
+
+  // 全部在播 → 不复用（走新开一格）
+  check('全部在播时没有可复用格', findReusableCell([mk('c1', '1024'), mk('c2', '5440')]) === null)
+
+  // 停止过的格子（roomId 清空）可以再复用
+  check('停止后的空格可复用', findReusableCell([mk('c1', ''), mk('c2', '5440')]).id === 'c1')
+
+  // 起播请求：写房间号 + 新 token；同一格连点两次 token 必须变
+  const cell = mk('c1', '')
+  requestCellPlay(cell, '1024', 10000, 0)
+  const t1 = cell.pendingPlay.token
+  check('起播请求带上房间号', cell.pendingPlay.roomId === '1024' && cell.roomInput === '1024')
+  check('起播请求默认 qn=10000 / codec=0', cell.pendingPlay.qn === 10000 && cell.pendingPlay.codec === 0)
+  requestCellPlay(cell, '5440', 10000, 0)
+  check('同一格再次点播会换 token（能重新起播）', cell.pendingPlay.token > t1 && cell.pendingPlay.roomId === '5440')
+}
+
 console.log('M5.1：顶部栏入口 / 在播头像（纯函数 + 静态契约）')
 {
   const {
@@ -530,9 +560,19 @@ console.log('M4 多路（返工：tab 内宫格）：静态契约')
     /if \(!visible\) \{[\s\S]{0,80}stopFollowPoll\(\)/.test(source) &&
     /else if \(followingOpen\)[\s\S]{0,120}setInterval/.test(source))
   check('M5：满 9 格不开新格，重复主播只高亮（按 mid 也去重）',
-    /if \(!canOpenMore\(cellsRef\.current\.list\)\)/.test(source) &&
-    /findCellByRoom\(cellsRef\.current\.list, roomId, entry\.mid\)/.test(source) &&
+    /if \(!canOpenMore\(s\.list\)\)/.test(source) &&
+    /findCellByRoom\(s\.list, roomId, entry\.mid\)/.test(source) &&
     /String\(c\.mid \|\| ''\) === anchor/.test(source))
+  // M5.3（用户实测）：有空格先复用第一格，不要总新开播放器
+  check('M5.3：有点主播时先找空闲播放器复用（第一格优先）',
+    /const reusable = findReusableCell\(s\.list\)/.test(source) &&
+    /if \(reusable\) \{[\s\S]{0,260}requestCellPlay\(reusable/.test(source))
+  // M5.3（用户实测）：点了就播，不是只填房间号
+  check('M5.3：点主播直接起播（pendingPlay → startPlayback）',
+    /requestCellPlay\(cell, roomId, 10000, codec\)/.test(source) &&
+    /const req = cell\.pendingPlay/.test(source) &&
+    /startPlayback\(String\(req\.roomId\)/.test(source) &&
+    /await startPlayback\(roomInput\.trim\(\), qn, codec\)/.test(source))
   check('M5：回放格子不滚直播弹幕', /player\.mode !== 'replay'/.test(source))
   check('M5：/play-url 返回 offline 时客户端走 /replay',
     /data\.reason === 'offline'/.test(source) && /apiGet\('\/replay'/.test(source))

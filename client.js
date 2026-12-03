@@ -1461,20 +1461,57 @@ window.__ModuleLoader__.load({
         if (player.roomId && player.mode !== 'replay' && settled) dm.connectDanmaku(player.roomId)
       }, [visible, ui.status, player.mode])
 
-      async function onStart() {
-        const roomId = roomInput.trim()
+      /**
+       * 起播一路：手动「播放」按钮与「点主播头像」共用。
+       * 回放不连直播弹幕（play() 结束后按 mode 决定）。
+       */
+      async function startPlayback(roomId, qnValue, codecValue) {
         if (!/^\d{1,12}$/.test(roomId)) {
           setInputError('房间号必须是数字')
           return
         }
         setInputError('')
+        setRoomInput(roomId)
         cell.roomInput = roomId
         danmaku.clear()
-        // M5：是否连直播弹幕由 play() 的结果决定（回放不连），这里先断开旧的。
         dm.disconnectDanmaku()
-        await channel.play(roomId, qn, codec)
+        await channel.play(roomId, qnValue, codecValue)
         if (player.mode !== 'replay' && visible) dm.connectDanmaku(roomId)
       }
+
+      async function onStart() {
+        await startPlayback(roomInput.trim(), qn, codec)
+      }
+
+      /**
+       * 消费父级的「直接起播」请求（点关注列表 / 顶部头像）。
+       *
+       * 新格要等 `<video>` 挂上（player.video 非空）才能 play()，否则
+       * createChannel().play() 会在 `if (!video) return` 里静默返回 ——
+       * 这正是用户看到的"只填了房间号、还得手动点播放"。
+       */
+      const consumedPlayToken = React.useRef(0)
+      React.useEffect(() => {
+        const req = cell.pendingPlay
+        if (!req || !req.token || req.token === consumedPlayToken.current) return
+        consumedPlayToken.current = req.token
+        // 消费掉，避免组件重挂载（如切会话）时把旧请求再播一遍
+        cell.pendingPlay = null
+        let alive = true
+        let tries = 0
+        const run = () => {
+          if (!alive) return
+          if (!player.video && tries < 60) {
+            tries += 1
+            setTimeout(run, 50)
+            return
+          }
+          if (!player.video) return
+          void startPlayback(String(req.roomId), Number(req.qn) || 10000, Number(req.codec) || 0)
+        }
+        run()
+        return () => { alive = false }
+      }, [cell.pendingPlay])
 
       function onStop() {
         dm.disconnectDanmaku()
@@ -1992,6 +2029,37 @@ window.__ModuleLoader__.load({
       return (Array.isArray(list) ? list : []).length < MAX_CELLS
     }
 
+    /**
+     * 找一格可以复用的空闲播放器（用户 2026-12-03：
+     * "点击主播头像，默认新开一个播放器，而不是用默认的第一个播放器"）。
+     *
+     * 判据是**这一路当前没有在播**（`player.roomId` 为空）：
+     *   - 刚打开面板时的第一格；
+     *   - 用户点「停止」/「×」关掉后留下的空格（停止会清 roomId）。
+     * 在播/暂停的格子（roomId 非空）不复用 —— 否则点第二个主播会把第一个换掉，
+     * 和 M5「多路同时看」的目标冲突。
+     */
+    function findReusableCell(list) {
+      return (Array.isArray(list) ? list : []).find((c) => {
+        const p = c && c.channel && c.channel.player
+        return Boolean(p) && !p.roomId
+      }) || null
+    }
+
+    /** 让某一格"直接起播"：写房间号 + 打一个一次性标记，由该格的组件消费。 */
+    let playTokenSeq = 0
+    function requestCellPlay(cell, roomId, qn, codec) {
+      cell.roomInput = String(roomId)
+      cell.pendingPlay = {
+        roomId: String(roomId),
+        qn: Number(qn) || 10000,
+        codec: Number(codec) || 0,
+        // ★ 每次点击都是新 token：同一格被连续点两次也要重新起播
+        token: (playTokenSeq += 1),
+      }
+      return cell
+    }
+
     // ─────────────── 顶部栏入口：看直播 + 在播头像（M5.1）───────────────
     //
     // 用户要的是「对话主页面顶部有插件入口 + 检测到的开播主播头像」。
@@ -2403,36 +2471,59 @@ window.__ModuleLoader__.load({
         // 避免"隐藏时清了定时器、恢复可见却再也不重启"的死角。
       }
 
-      /** 点主播：复用 M4 宫格开播；已开过只高亮，满 9 格给提示。 */
+      /**
+       * 点主播：**优先复用空闲的播放器**（第一格优先），没有空闲的才新开一格；
+       * 已开过只高亮；满 9 格给提示。
+       *
+       * 用户 2026-12-03 的两个要求：
+       *   1. 不要总是新开播放器 —— 有空格就用空格（默认的第一格）；
+       *   2. 点了就**直接起播**，不是只填房间号让用户再点「播放」。
+       *
+       * ★ 为什么不能在这里直接 `channel.play()`：
+       *   新格的 ChannelCell 还没挂载，`player.video` 是 null，play() 会直接 return。
+       *   所以统一写 `cell.pendingPlay`，由格子的组件在挂载/更新后消费并起播。
+       */
       function openFromFollowing(entry) {
         const roomId = String(entry.roomId || '')
-        const existing = findCellByRoom(cellsRef.current.list, roomId, entry.mid)
+        if (!roomId) return
+        const s = cellsRef.current
+        const existing = findCellByRoom(s.list, roomId, entry.mid)
         if (existing) {
           setActiveId(existing.id)
           setFollowingOpen(false)
           stopFollowPoll()
           return
         }
-        if (!canOpenMore(cellsRef.current.list)) {
+
+        // ① 有空闲播放器（第一格优先）→ 复用它
+        const reusable = findReusableCell(s.list)
+        if (reusable) {
+          reusable.mid = String(entry.mid || '')
+          requestCellPlay(reusable, roomId, 10000, codec)
+          setCells([...s.list])
+          setActiveId(reusable.id)
+          setFollowingOpen(false)
+          stopFollowPoll()
+          return
+        }
+
+        // ② 都在播 → 新开一格（最多 9 格）
+        if (!canOpenMore(s.list)) {
           setFollowingError('最多 9 路，请先关掉一格再开')
           return
         }
-        const s = cellsRef.current
-        const cell = { id: 'c' + s.next, channel: createChannel(), dm: createDanmaku(), roomInput: roomId, mid: String(entry.mid || '') }
+        const cell = {
+          id: 'c' + s.next, channel: createChannel(), dm: createDanmaku(),
+          roomInput: roomId, mid: String(entry.mid || ''),
+        }
         s.next += 1
+        requestCellPlay(cell, roomId, 10000, codec)
         s.list = [...s.list, cell]
         setCells(s.list)
         setActiveId(cell.id)
         setFollowingOpen(false)
         stopFollowPoll()
         if (s.list.length === 2 && cols === 1 && readLayoutPref() === 1) onLayout(2)
-        // 与 ChannelCell 的 onStart 保持一致：先清空上一场的弹幕再起播。
-        // 回放不连直播弹幕（play() 结束后按 mode 决定）。
-        cell.dm.disconnectDanmaku()
-        cell.dm.danmaku.clear()
-        void cell.channel.play(roomId, 10000, codec).then(() => {
-          if (cell.channel.player.mode !== 'replay' && visible) cell.dm.connectDanmaku(roomId)
-        })
       }
 
       // ── M5.1：顶部栏头像点击 → 复用同一个开播入口 ──
@@ -2913,6 +3004,8 @@ window.__ModuleLoader__.load({
         gridMetrics, MAX_CELLS, LAYOUT_CHOICES, readLayoutPref, writeLayoutPref,
         // M5：关注列表分组 / 去重 / 满 9 格判定，纯函数，自检钉死
         groupFollowings, findCellByRoom, canOpenMore, FOLLOW_STATUS_TTL, FOLLOW_LIST_TTL,
+        // M5.3：空播放器复用 + 直接起播
+        findReusableCell, requestCellPlay,
         // M5.1：顶部栏在播头像
         pickLiveEntries, MAX_HEADER_AVATARS, HEADER_POLL_MS, HEADER_SLOT, HEADER_ENTRY_ID,
         takePendingRooms, requestOpenRoom,
