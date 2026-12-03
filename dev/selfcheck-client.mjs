@@ -555,6 +555,27 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
   check('紧凑模式只留「⋯」按钮 + 操作面板',
     /compact && h\('button'/.test(source) && /S\.cellMenuBtn/.test(source) &&
     /compact && panelOpen && h\('div'/.test(source) && /S\.cellPanel/.test(source))
+
+  // ★「面板打开了收不回去」回归点（用户 2026-12-03 截图）：
+  //   面板 zIndex:5 盖住按钮 zIndex:4 → 按钮点不到，面板永远关不掉。
+  //   数据侧断言：按钮 z-index 必须 > 面板 z-index。
+  {
+    const menuZ = /cellMenuBtn: \{[\s\S]{0,200}?zIndex: (\d+)/.exec(source)
+    const panelZ = /cellPanel: \{[\s\S]{0,200}?zIndex: (\d+)/.exec(source)
+    const zBtn = menuZ ? Number(menuZ[1]) : NaN
+    const zPanel = panelZ ? Number(panelZ[1]) : NaN
+    check('「⋯」按钮的 z-index 高于面板（否则面板盖住按钮，收不回去）',
+      Number.isFinite(zBtn) && Number.isFinite(zPanel) && zBtn > zPanel,
+      'button=' + zBtn + ' panel=' + zPanel)
+  }
+  check('面板打开时按钮切成「收起」态（带 aria-expanded）',
+    /panelOpen \? S\.cellMenuBtnOpen : S\.cellMenuBtn/.test(source) &&
+    /'aria-expanded': panelOpen \? 'true' : 'false'/.test(source))
+  check('面板打开时按钮显示 ×（不是一直显示 ⋯）', /panelOpen \? '×' : '⋯'/.test(source))
+  check('点面板外能收起（格子根节点 + 视频区都 setPanelOpen(false)）',
+    /onActivate\(cell\.id\); setPanelOpen\(false\)/.test(source) &&
+    /e\.stopPropagation\(\); setPanelOpen\(false\)/.test(source))
+  check('面板顶部留出 26px 给「×」按钮', /padding: '26px 6px 6px'/.test(source))
   // 面板内容跨 ~78 行，用「区块提取」再判断，别用脆弱的字符跨度
   const panelStart = source.indexOf("compact && panelOpen && h('div'")
   const panelBlock = panelStart < 0 ? '' : source.slice(panelStart, panelStart + 4000)

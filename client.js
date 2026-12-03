@@ -171,17 +171,30 @@ window.__ModuleLoader__.load({
        * 用户 2026-12-03 截图：9 路时发弹幕框、标题、状态把画面挡得看不清。
        */
       cellMenuBtn: {
-        position: 'absolute', top: 4, right: 4, zIndex: 4,
+        // ★ zIndex 必须**高于** cellPanel(5)：面板是 inset:3 盖住整格的，
+        //   按钮在面板之下就再也点不到 —— 用户 2026-12-03 反馈"面板打开了收不回去"。
+        position: 'absolute', top: 4, right: 4, zIndex: 6,
         width: 22, height: 22, padding: 0, borderRadius: 999, cursor: 'pointer',
         border: '1px solid rgba(255,255,255,.4)',
         background: 'rgba(0,0,0,.66)', color: '#fff',
         font: '13px/1 system-ui, -apple-system, sans-serif',
         pointerEvents: 'auto',
       },
+      /** 面板打开时按钮变成「收起」态：更醒目，且始终浮在面板之上。 */
+      cellMenuBtnOpen: {
+        position: 'absolute', top: 4, right: 4, zIndex: 6,
+        width: 22, height: 22, padding: 0, borderRadius: 999, cursor: 'pointer',
+        border: '1px solid rgba(255,255,255,.75)',
+        background: 'rgba(255,255,255,.92)', color: '#111',
+        font: '700 13px/1 system-ui, -apple-system, sans-serif',
+        pointerEvents: 'auto',
+      },
       /** 紧凑模式的操作面板：盖住整格，半透明黑底，内容可滚。 */
       cellPanel: {
         position: 'absolute', inset: 3, zIndex: 5,
-        background: 'rgba(14,14,14,.95)', borderRadius: 5, padding: 6,
+        background: 'rgba(14,14,14,.95)', borderRadius: 5,
+        // 顶部多留 26px：右上角那颗「×」浮在面板之上（zIndex 6），别压住标题
+        padding: '26px 6px 6px',
         display: 'flex', flexDirection: 'column', gap: 4,
         overflowY: 'auto', pointerEvents: 'auto',
         border: '1px solid rgba(255,255,255,.2)',
@@ -1427,8 +1440,9 @@ window.__ModuleLoader__.load({
        */
       return h('div', {
         ref: rootRef,
-        // 整格可点：点一下就把它设为"当前路"
-        onClick: () => onActivate(cell.id),
+        // 整格可点：设为"当前路"；顺带收起紧凑面板 —— 点面板外算"取消"，
+        // 这样即使按钮有什么意外，用户点一下画面也能退出（多一条退路）。
+        onClick: () => { onActivate(cell.id); setPanelOpen(false) },
         style: {
           display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, minHeight: 0,
           // ★ flex:'1 1 auto' 必须写：单路时父容器是 flex column 且只有一个子项，
@@ -1478,7 +1492,8 @@ window.__ModuleLoader__.load({
           h('video', {
             ref: videoRef, style: S.video, controls: true, playsInline: true,
             'aria-label': '直播间画面',
-            onClick: (e) => e.stopPropagation(),
+            // 点画面 = 取消面板（但不冒泡给格子，免得视频控件点击被当成换路）
+            onClick: (e) => { e.stopPropagation(); setPanelOpen(false) },
           }),
           // 弹幕 canvas 容器
           h('div', {
@@ -1576,12 +1591,15 @@ window.__ModuleLoader__.load({
             role: 'alert',
           }, dmSendError),
 
-          // ── 紧凑模式：「⋯」按钮 + 操作面板 ──
+          // ── 紧凑模式：「⋯」/「×」按钮 + 操作面板 ──
+          // 按钮的 zIndex(6) 高于面板(5)，所以面板打开时它仍然可点 ——
+          // 这就是"收不回去"的修复点（用户 2026-12-03 截图）。
           compact && h('button', {
-            style: S.cellMenuBtn,
+            style: panelOpen ? S.cellMenuBtnOpen : S.cellMenuBtn,
             onClick: (e) => { e.stopPropagation(); setPanelOpen((v) => !v) },
-            'aria-label': '这一路的操作',
-            title: '这一路的操作（发弹幕 / 画质 / 播放停止）',
+            'aria-label': panelOpen ? '收起操作面板' : '这一路的操作',
+            'aria-expanded': panelOpen ? 'true' : 'false',
+            title: panelOpen ? '收起' : '这一路的操作（发弹幕 / 画质 / 播放停止）',
           }, panelOpen ? '×' : '⋯'),
 
           compact && panelOpen && h('div', {
