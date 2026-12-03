@@ -407,7 +407,10 @@ console.log('M4 多路（返工：tab 内宫格）：静态契约')
   check('源码里不再有模块级 const danmaku 单例', !/^    const danmaku = \{/m.test(source))
   check('hls.js 加载器是模块级共享（不是每路各加载一次）', /^    let hlsLoading = null$/m.test(source))
   check('HEVC 探测结果模块级缓存（各路共享）', /^    let hevcSupportedCache$/m.test(source))
-  check('不再有外置音量滑块（用户 2026-12-02：用 <video controls> 自带的）', !/'aria-label': '这一路的音量'/.test(source))
+  // 用户 2026-12-02 要求去掉工具栏里的外置音量（正常尺寸用 <video controls> 自带的）；
+  // 2026-12-03 又要求 9 路紧凑模式里能调音量 —— 所以音量只在紧凑面板里，工具行里没有。
+  check('工具行没有外置音量滑块（正常尺寸用原生控制条）',
+    !/S.toolbar[\s\S]{0,600}'aria-label': '这一路的音量'/.test(source))
   check('volumechange 仍回写 player.volume（原生控制条的调整在重 attach 后不被吞）', /addEventListener\('volumechange'/.test(source))
   check('「+ 新开一路」在工具栏，调 addCell 加一格（不是 openTab 新页面）',
     /\+ 新开一路/.test(source) && /onClick: addCell/.test(source) && !/right\.openTab\(KIND\)[\s\S]{0,200}新开一路/.test(source))
@@ -578,7 +581,7 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
   check('面板顶部留出 26px 给「×」按钮', /padding: '26px 6px 6px'/.test(source))
   // 面板内容跨 ~78 行，用「区块提取」再判断，别用脆弱的字符跨度
   const panelStart = source.indexOf("compact && panelOpen && h('div'")
-  const panelBlock = panelStart < 0 ? '' : source.slice(panelStart, panelStart + 4000)
+  const panelBlock = panelStart < 0 ? '' : source.slice(panelStart, panelStart + 6000)
   check('紧凑面板里发弹幕仍然可用（登录时才有输入框）',
     panelBlock.length > 0 && /placeholder: '发弹幕…'/.test(panelBlock))
   check('紧凑面板里有画质 / 弹幕开关 / 播放停止关闭',
@@ -586,9 +589,25 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
     /弹幕开/.test(panelBlock) &&
     /}, '停止'\)/.test(panelBlock) &&
     /}, '播放'\)/.test(panelBlock))
+  // ★ 用户 2026-12-03 三点：
+  {
+    const panelNoStatus = /' · 弹幕 ' \+ danmakuStatusText\(ui\.danmakuStatus\)\)/.test(panelBlock)
+    check('面板标题下面不再拼状态摘要（占地方）', panelNoStatus === false)
+  }
+  check('面板里有「刷新」按钮（重新取流）',
+    /}, '刷新'\)/.test(panelBlock) && /function onRefresh\(/.test(source))
+  check('刷新用当前在播房间号并重连弹幕',
+    /function onRefresh\(\)[\s\S]{0,600}dm\.disconnectDanmaku\(\)[\s\S]{0,200}channel\.play\(roomId, qn, codec\)/ .test(source))
+  check('面板里有音量滑块 + 静音按钮（9 路时原生控制条点不着）',
+    /'aria-label': '这一路的音量'/.test(panelBlock) &&
+    /onToggleMute/.test(panelBlock) &&
+    /function onVolume\(/.test(source) && /function onToggleMute\(/.test(source))
+  check('音量写入同步到 <video>（原生控制条与面板同一个真相）',
+    /function onVolume\(value\)[\s\S]{0,300}player\.volume = next[\s\S]{0,200}player\.video\.volume = next/.test(source))
   check('底部信息条浮在画面内部（absolute），不占布局', /底部信息条（浮在画面内部/.test(source) && /position: 'absolute', left: 0, right: 0, bottom: 40, zIndex: 2/.test(source))
   check('底部条给原生控制条留出 40px', /bottom: 40, zIndex: 2/.test(source))
-  check('源码里不再有外置音量滑块（用 <video controls> 自带的）', !/'aria-label': '这一路的音量'/.test(source))
+  check('音量控件只在紧凑面板里（9 路时原生控制条点不着）',
+    /compact && panelOpen[\s\S]{0,8000}'aria-label': '这一路的音量'/.test(source))
   check('登录对话框有主题色与遮罩', /loginDialog && h\('div'/.test(source) && /background: 'rgba\(0,0,0,\.6\)'/.test(source))
 }
 

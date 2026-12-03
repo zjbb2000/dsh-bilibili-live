@@ -430,6 +430,8 @@ window.__ModuleLoader__.load({
         watchdog: null,
         /** 每路独立音量（0~1）。多路同开时用户要能把没在看的路单独调小 / 静音 */
         volume: 0.8,
+        /** 静音前的音量，取消静音时恢复（面板里的 🔊 按钮用） */
+        lastVolume: 0.8,
         notes: [],
         subscribers: new Set(),
 
@@ -1400,6 +1402,51 @@ window.__ModuleLoader__.load({
         setDmSending(false)
       }
 
+      /**
+       * 音量（每路独立）。
+       *
+       * 正常尺寸下用 `<video controls>` 自带的；紧凑模式（9 路）里原生控制条
+       * 小到点不着，所以面板里也给一套 —— 用户 2026-12-03 反馈"9 路时找不到调音量的地方"。
+       * 两边写的是同一个 `player.volume`，任一入口改都会同步到 `<video>`。
+       */
+      function onVolume(value) {
+        const next = Math.min(1, Math.max(0, Number(value)))
+        player.volume = next
+        if (player.video) player.video.volume = next
+        player.emit({ volume: next })
+      }
+
+      /** 静音切换（记住静音前的音量，取消静音时恢复）。 */
+      function onToggleMute() {
+        if (player.volume > 0) {
+          player.lastVolume = player.volume
+          onVolume(0)
+        } else {
+          onVolume(player.lastVolume && player.lastVolume > 0 ? player.lastVolume : 0.8)
+        }
+      }
+
+      /**
+       * 刷新 = 重新取流（用户 2026-12-03 要求）。
+       *
+       * 和「播放」的区别：播放需要输入框里有合法的房间号；刷新直接用**当前在播的**
+       * 房间号（`player.roomId`），适用于"画面卡住 / 地址过期"这种情况，
+       * 不用重新输房间号。没有在播过就退回输入框里的值。
+       */
+      function onRefresh() {
+        const roomId = player.roomId || roomInput.trim()
+        if (!/^\d{1,12}$/.test(roomId)) {
+          setInputError('房间号必须是数字')
+          return
+        }
+        setInputError('')
+        // 弹幕一起重连：取流换了地址，旧 SSE 留着也是废的
+        dm.disconnectDanmaku()
+        void channel.play(roomId, qn, codec).then(() => {
+          if (player.roomId) dm.connectDanmaku(player.roomId)
+        })
+      }
+
       function onRetry() {
         const roomId = player.roomId || roomInput.trim()
         if (!/^\d{1,12}$/.test(roomId)) {
@@ -1606,15 +1653,12 @@ window.__ModuleLoader__.load({
             style: S.cellPanel,
             onClick: (e) => e.stopPropagation(),
           },
-            // 标题 + 状态（完整版信息都在这）
+            // 标题（状态摘要行已删 —— 用户 2026-12-03 反馈"播放中·原画(10000)·弹幕未…"占地方。
+            // 这些信息看画面右上角的画质按钮和播放状态就够了）
             ui.room && ui.room.title && h('div', {
               style: { color: '#fff', fontSize: 10, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
               title: ui.room.title,
             }, (ui.room.live ? '● ' : '○ ') + ui.room.title),
-            h('div', { style: { color: 'rgba(255,255,255,.75)', fontSize: 9, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-              statusText +
-              (ui.stream ? ' · ' + ui.stream.qnLabel + '(' + ui.stream.qn + ')' : '') +
-              ' · 弹幕 ' + danmakuStatusText(ui.danmakuStatus)),
 
             // 房间号（可换台）
             h('input', {
@@ -1636,11 +1680,41 @@ window.__ModuleLoader__.load({
                 onClick: () => { onStop(); setPanelOpen(false) },
                 disabled: ui.status === 'idle' && !player.roomId,
               }, '停止'),
+              // 刷新 = 重新取流（用户 2026-12-03 要求）；不收起面板，方便连点
+              h('button', {
+                style: { ...S.btn, flex: '0 0 auto', height: 20, padding: '0 5px', fontSize: 10 },
+                onClick: (e) => { e.stopPropagation(); onRefresh() },
+                disabled: ui.status === 'resolving' || (!player.roomId && !roomInput.trim()),
+                title: '重新取流（画面卡住 / 地址过期时用）',
+                'aria-label': '重新取流',
+              }, '刷新'),
               h('button', {
                 style: { ...S.btn, flex: '0 0 auto', height: 20, padding: '0 5px', fontSize: 10 },
                 onClick: () => onClose(cell.id),
                 title: '关掉这一路',
               }, '×'),
+            ),
+
+            // 音量（用户 2026-12-03：9 路时找不到调音量的地方 —— 格子里原生控制条
+            // 在这么小的尺寸下几乎点不到，所以面板里必须有一个）
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 4 } },
+              h('button', {
+                style: { ...S.btn, flex: '0 0 auto', height: 20, padding: '0 5px', fontSize: 10 },
+                onClick: (e) => { e.stopPropagation(); onToggleMute() },
+                title: player.volume > 0 ? '静音' : '取消静音',
+                'aria-label': player.volume > 0 ? '静音' : '取消静音',
+              }, player.volume > 0 ? '🔊' : '🔇'),
+              h('input', {
+                type: 'range', min: 0, max: 1, step: 0.05,
+                value: String(typeof ui.volume === 'number' ? ui.volume : player.volume),
+                'aria-label': '这一路的音量',
+                title: '这一路的音量',
+                onClick: (e) => e.stopPropagation(),
+                onChange: (e) => onVolume(e.target.value),
+                style: { flex: '1 1 auto', minWidth: 0, height: 18, margin: 0 },
+              }),
+              h('span', { style: { color: 'rgba(255,255,255,.7)', fontSize: 9, flex: '0 0 auto', minWidth: 22, textAlign: 'right' } },
+                Math.round((typeof ui.volume === 'number' ? ui.volume : player.volume) * 100) + '%'),
             ),
 
             // 画质 + 弹幕开关
