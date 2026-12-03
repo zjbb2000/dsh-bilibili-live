@@ -328,10 +328,17 @@ console.log('M5：关注 / 状态 / 回放路由（上游 fetch 打桩，不依�
     }
     if (u.includes('x/relation/followings')) {
       followingCalls += 1
-      return jsonRes({ code: 0, data: { list: { total: 2, list: [
-        { mid: 1001, uname: '主播A', face: 'f1', sign: 's1' },
-        { mid: 1002, uname: '主播B', face: 'f2', sign: 's2' },
-      ] } } })
+      // ★ 必须是**真实形状**：`data.list` 是数组 + `data.total`。
+      //   之前这里照文档旧示例写成 `{list:{list,total}}`，把
+      //   "关注列表永远为空"的 bug 藏过去了（用户实测才发现）。
+      return jsonRes({ code: 0, data: {
+        re_version: 0,
+        total: 2,
+        list: [
+          { mid: 1001, uname: '主播A', face: 'f1', sign: 's1' },
+          { mid: 1002, uname: '主播B', face: 'f2', sign: 's2' },
+        ],
+      } })
     }
     if (u.includes('get_status_info_by_uids')) {
       statusCalls += 1

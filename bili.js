@@ -1004,14 +1004,45 @@ export async function fetchLiveStatuses(mids) {
   return out
 }
 
-/** 拉关注列表一页（WBI 签名 + Cookie）。ps 实测可用 50。 */
-export async function fetchFollowingPage(mid, page, pageSize, cookie) {
-  const keys = await fetchWbiKeys(cookie)
+/**
+ * 解析关注列表响应。
+ *
+ * ★ 2026-12-03 修复（用户实测"关注里一个在播都没有"）：
+ *   `x/relation/followings` 的真实形状是 **`data.list` 是数组 + `data.total`**：
+ *     { code:0, data:{ list:[{mid,uname,face,...}], re_version:..., total:141 } }
+ *   之前按官方文档旧示例的 `data.list.list` 解析 → 永远 []，
+ *   于是下拉栏与顶部头像一个主播都拿不到。这里同时兼容两种形状。
+ */
+export function parseFollowingList(data) {
+  const raw = data || {}
+  const list = Array.isArray(raw.list) ? raw.list : ((raw.list && raw.list.list) || [])
+  const total = Number(
+    raw.total !== undefined && raw.total !== null
+      ? raw.total
+      : (raw.list && raw.list.total),
+  ) || 0
+  return {
+    entries: (Array.isArray(list) ? list : []).map((row) => ({
+      mid: String(row.mid ?? ''),
+      uname: String(row.uname ?? ''),
+      face: String(row.face ?? ''),
+      sign: String(row.sign ?? ''),
+    })),
+    total,
+  }
+}
+
+/**
+ * 拉关注列表一页（WBI 签名 + Cookie）。ps 实测可用 50。
+ * @param {object} [keys] 已取到的 WBI keys；分页时复用，避免每页重取 nav
+ */
+export async function fetchFollowingPage(mid, page, pageSize, cookie, keys) {
+  const wbi = keys && keys.imgKey && keys.subKey ? keys : await fetchWbiKeys(cookie)
   // ★ 2026-12-03 实测：/x/relation/followings/wbi 是 404，正确路径是无 /wbi 的旧路径
   //   （签名仍用 WBI 的 w_rid/wts 拼在 query 上，报错语义与官方一致）。
   const url = signedApiUrl('https://api.bilibili.com/x/relation/followings', {
     vmid: String(mid), pn: String(page), ps: String(pageSize), order: 'desc',
-  }, mixinKey(keys.imgKey, keys.subKey))
+  }, mixinKey(wbi.imgKey, wbi.subKey))
   const res = await fetch(url, {
     headers: { ...channelHeaders('web'), Referer: 'https://space.bilibili.com/' + mid, Cookie: cookie },
     signal: AbortSignal.timeout(12000),
@@ -1025,26 +1056,18 @@ export async function fetchFollowingPage(mid, page, pageSize, cookie) {
     }
     throw new Error('关注列表失败：code=' + body.code + ' ' + (body.message || ''))
   }
-  const list = (((body.data || {}).list || {}))
-  return {
-    entries: (list.list || []).map((row) => ({
-      mid: String(row.mid ?? ''),
-      uname: String(row.uname ?? ''),
-      face: String(row.face ?? ''),
-      sign: String(row.sign ?? ''),
-    })),
-    total: Number(list.total) || 0,
-  }
+  return parseFollowingList(body.data)
 }
 
-/** 拉全部关注（分页上限 maxPages 页，防无限拉）。 */
+/** 拉全部关注（分页上限 maxPages 页，防无限拉）。WBI keys 只取一次。 */
 export async function fetchFollowings(mid, cookie, opts = {}) {
   const pageSize = Number(opts.pageSize) > 0 ? Math.floor(opts.pageSize) : 50
   const maxPages = Number(opts.maxPages) > 0 ? Math.floor(opts.maxPages) : 10
   const entries = []
   let total = 0
+  const keys = await fetchWbiKeys(cookie)
   for (let page = 1; page <= maxPages; page += 1) {
-    const result = await fetchFollowingPage(mid, page, pageSize, cookie)
+    const result = await fetchFollowingPage(mid, page, pageSize, cookie, keys)
     total = result.total
     entries.push(...result.entries)
     if (entries.length >= total || result.entries.length < pageSize) break
@@ -1082,7 +1105,12 @@ export async function resolveReplay(uid, cookie, opts = {}) {
     error.reason = searchRes.status === 412 || searchBody.code === -352 ? 'risk-control' : 'risk-control'
     throw error
   }
-  const picked = pickReplayArchive(searchBody.data && searchBody.data.list && searchBody.data.list.vlist)
+  // space/arc/search 的稿件列表也是"有时对象有时数组"：两种都接住
+  const searchData = searchBody.data || {}
+  const vlist = Array.isArray(searchData.list)
+    ? searchData.list
+    : ((searchData.list && searchData.list.vlist) || [])
+  const picked = pickReplayArchive(vlist)
   if (!picked || !picked.bvid) {
     const error = new Error('该主播暂无可播放的直播回放')
     error.reason = 'no-replay'

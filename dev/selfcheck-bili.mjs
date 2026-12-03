@@ -24,6 +24,7 @@ import {
   normalizeLiveStatus,
   signedApiUrl,
   pickReplayArchive,
+  parseFollowingList,
 } from '../bili.js'
 
 let failed = 0
@@ -174,6 +175,26 @@ console.log('M5：关注 / 状态 / 回放纯函数（§6.5 实测结论钉死�
   check('没有回放稿件时取最新的一条并标记 archive',
     pickReplayArchive([{ bvid: 'BV3', title: '某视频' }]).kind === 'archive')
   check('空列表返回 null', pickReplayArchive([]) === null)
+
+  // ★ 用户实测回归点：关注列表真实形状是 `data.list` 数组 + `data.total`，
+  //   不是 `data.list.list`。按错的形状解析 → 下拉栏和顶部头像永远空。
+  const real = parseFollowingList({
+    re_version: 0,
+    total: 141,
+    list: [
+      { mid: 7706705, uname: '阿梓', face: 'https://i0.hdslb.com/a.jpg', sign: 's' },
+      { mid: 1950658, uname: '主播B', face: 'f', sign: '' },
+    ],
+  })
+  check('关注列表解析：data.list 为数组时能拿到条目', real.entries.length === 2, String(real.entries.length))
+  check('关注列表解析：total 取 data.total', real.total === 141, String(real.total))
+  check('关注列表解析：条目字段保留',
+    real.entries[0].mid === '7706705' && real.entries[0].uname === '阿梓' && real.entries[0].face.includes('i0.hdslb.com'))
+  check('关注列表解析：null / 空响应不崩',
+    parseFollowingList(null).entries.length === 0 && parseFollowingList(undefined).total === 0)
+  check('关注列表解析：兼容旧的 {list:{list,total}} 形状',
+    parseFollowingList({ list: { list: [{ mid: 1, uname: 'x' }], total: 3 } }).entries.length === 1 &&
+    parseFollowingList({ list: { list: [], total: 3 } }).total === 3)
 
   // 实测坑：/x/relation/followings/wbi 是 404，必须用无 /wbi 的路径。
   const biliSource = readFileSync(new URL('../bili.js', import.meta.url), 'utf8')
