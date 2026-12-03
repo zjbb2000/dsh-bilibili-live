@@ -187,7 +187,7 @@ export async function apply(ctx) {
 
         // ── 健康检查：不鉴权，便于排查（不返回任何凭据或流地址）──
         if (route === '/ping') {
-          return json({ ok: true, version: '0.4.4', at: Date.now(), origin: originOf(ctx) })
+          return json({ ok: true, version: '0.4.5', at: Date.now(), origin: originOf(ctx) })
         }
 
         /**
