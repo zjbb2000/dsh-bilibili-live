@@ -165,6 +165,27 @@ window.__ModuleLoader__.load({
         fontSize: 12, fontWeight: 600, lineHeight: 1.4,
         overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
       },
+      /**
+       * 紧凑模式的「⋯」按钮：9 宫格时每格只有一两百像素，所有控件必须收起来，
+       * 只在画面右上角留这一颗，点开才是操作面板（发弹幕 / 画质 / 播放停止关闭）。
+       * 用户 2026-12-03 截图：9 路时发弹幕框、标题、状态把画面挡得看不清。
+       */
+      cellMenuBtn: {
+        position: 'absolute', top: 4, right: 4, zIndex: 4,
+        width: 22, height: 22, padding: 0, borderRadius: 999, cursor: 'pointer',
+        border: '1px solid rgba(255,255,255,.4)',
+        background: 'rgba(0,0,0,.66)', color: '#fff',
+        font: '13px/1 system-ui, -apple-system, sans-serif',
+        pointerEvents: 'auto',
+      },
+      /** 紧凑模式的操作面板：盖住整格，半透明黑底，内容可滚。 */
+      cellPanel: {
+        position: 'absolute', inset: 3, zIndex: 5,
+        background: 'rgba(14,14,14,.95)', borderRadius: 5, padding: 6,
+        display: 'flex', flexDirection: 'column', gap: 4,
+        overflowY: 'auto', pointerEvents: 'auto',
+        border: '1px solid rgba(255,255,255,.2)',
+      },
       meta: { color: 'var(--dsw-alias-label-secondary)', fontSize: 11 },
       warn: { color: 'var(--dsw-alias-state-warn-primary)', fontSize: 11, lineHeight: 1.5 },
       err: { color: 'var(--dsw-alias-state-error-primary)', fontSize: 11, lineHeight: 1.5 },
@@ -1200,19 +1221,28 @@ window.__ModuleLoader__.load({
      *   - 这个组件**卸载**时（被关掉、或整个面板卸载）才真正停流；
      *   - 不可见就停：父级传 `visible`，格子只管自己那一路。
      *
-     * 紧凑布局（用户 2026-12-02 要求）：
+     * 紧凑布局（用户 2026-12-02 / 2026-12-03 要求）：
      *   - 画质：画面右上角的小菜单（和弹幕开关并排），不占布局行；
      *   - 编码：**容器级**，所有格子统一生效（`codec` 从父级传进来）；
      *   - 音量：用 `<video controls>` 自带的，不再外置滑块；
      *   - 状态 / 发弹幕：压到画面**内部**的底部条里，不占格子高度。
-     *     这样多宫格时画面不被下面几行挤没，底部弹幕也不被相邻格子遮挡。
+     *
+     * ★ 极限尺寸（9 路宫格）另有一套「紧凑模式」：格子小到一套阈值以下时，
+     *   工具行与画面上所有浮层**全部收起**，只在右上角留一颗「⋯」，
+     *   点开才是操作面板（发弹幕 / 画质 / 播放停止关闭都在里面）。
+     *   用户 2026-12-03 截图：9 路时发弹幕框、标题、状态把画面挡得看不清。
+     *   判据用**实测格子尺寸**（ResizeObserver），不猜格数 —— 浮窗拉大时 9 路也该显示全控件。
      */
+    const COMPACT_W = 260   // 格子宽小于这个值 → 紧凑模式
+    const COMPACT_H = 200   // 或高小于这个值
+
     function ChannelCell({ cell, visible, active, onActivate, onClose, login, onSendDanmaku, codec, onCodec, hevcOff }) {
       const { channel, dm } = cell
       const { player } = channel
       const { danmaku } = dm
       const videoRef = React.useRef(null)
       const layerRef = React.useRef(null)
+      const rootRef = React.useRef(null)
       const [ui, setUi] = React.useState(() => ({ ...INITIAL_UI, danmakuEnabled: danmaku.enabled }))
       const [roomInput, setRoomInput] = React.useState(cell.roomInput || '')
       const [inputError, setInputError] = React.useState('')
@@ -1221,6 +1251,31 @@ window.__ModuleLoader__.load({
       const [dmSending, setDmSending] = React.useState(false)
       const [dmSendError, setDmSendError] = React.useState('')
       const [qnMenu, setQnMenu] = React.useState(false)   // 画质菜单开合
+      /** 紧凑模式：格子太小，收起工具行和所有浮层，只留「⋯」 */
+      const [compact, setCompact] = React.useState(false)
+      /** 紧凑模式下「⋯」点开的面板 */
+      const [panelOpen, setPanelOpen] = React.useState(false)
+
+      /** 按格子实测尺寸决定是否紧凑。浮窗拉大/拉小都会重新判。 */
+      React.useEffect(() => {
+        const el = rootRef.current
+        if (!el || typeof window.ResizeObserver !== 'function') return () => {}
+        const apply = (w, h) => {
+          const next = w < COMPACT_W || h < COMPACT_H
+          setCompact((prev) => (prev === next ? prev : next))
+        }
+        const rect = el.getBoundingClientRect()
+        apply(rect.width, rect.height)
+        const ro = new window.ResizeObserver((entries) => {
+          const box = entries[0] && entries[0].contentRect
+          if (box) apply(box.width, box.height)
+        })
+        ro.observe(el)
+        return () => { try { ro.disconnect() } catch { /* 忽略 */ } }
+      }, [])
+
+      // 退出紧凑模式时把面板关掉，避免它下次进入紧凑态时又莫名打开
+      React.useEffect(() => { if (!compact && panelOpen) setPanelOpen(false) }, [compact, panelOpen])
 
       React.useEffect(() => player.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [player])
       React.useEffect(() => danmaku.subscribe((patch) => setUi((prev) => ({ ...prev, ...patch }))), [danmaku])
@@ -1371,6 +1426,7 @@ window.__ModuleLoader__.load({
        * 编码由父级统一控制，所有格子生效（这里不再有编码下拉）。
        */
       return h('div', {
+        ref: rootRef,
         // 整格可点：点一下就把它设为"当前路"
         onClick: () => onActivate(cell.id),
         style: {
@@ -1387,10 +1443,11 @@ window.__ModuleLoader__.load({
           background: 'var(--dsw-alias-bg-layer-2)',
         },
       },
-        // 工具行：房间号 / 播放 / 停止 / 关闭（压成一行，高度 22）
-        h('div', { style: { ...S.row, gap: 3, flex: '0 0 auto' } },
+        // ── 工具行：房间号 / 播放 / 停止 / 关闭 ──
+        // 紧凑模式下整行不渲染：9 路时它折成 3 行，比画面还高。
+        !compact && h('div', { style: { ...S.row, gap: 3, flex: '0 0 auto', flexWrap: 'nowrap' } },
           h('input', {
-            style: inputError ? S.inputBad : { ...S.input, minWidth: 30, height: 22, padding: '0 6px' },
+            style: inputError ? S.inputBad : { ...S.input, minWidth: 30, height: 22, padding: '0 6px', flex: '1 1 60px' },
             value: roomInput,
             placeholder: '输入房间号，点击播放开始观看',
             'aria-label': 'B 站直播间房间号',
@@ -1399,52 +1456,52 @@ window.__ModuleLoader__.load({
             onKeyDown: (e) => { if (e.key === 'Enter') void onStart() },
           }),
           h('button', {
-            style: { ...S.btnPrimary, height: 22, padding: '0 7px' }, onClick: (e) => { e.stopPropagation(); onStart() },
+            style: { ...S.btnPrimary, height: 22, padding: '0 7px', flex: '0 0 auto' },
+            onClick: (e) => { e.stopPropagation(); onStart() },
             disabled: ui.status === 'resolving', title: '播放',
           }, ui.status === 'resolving' ? '…' : '播放'),
           h('button', {
-            style: { ...S.btn, height: 22, padding: '0 6px' }, title: '停止',
+            style: { ...S.btn, height: 22, padding: '0 6px', flex: '0 0 auto' }, title: '停止',
             onClick: (e) => { e.stopPropagation(); onStop() },
             disabled: ui.status === 'idle' && !player.roomId,
           }, '停止'),
           h('button', {
-            style: { ...S.btn, height: 22, padding: '0 6px' }, title: '关掉这一路',
+            style: { ...S.btn, height: 22, padding: '0 6px', flex: '0 0 auto' }, title: '关掉这一路',
             onClick: (e) => { e.stopPropagation(); onClose(cell.id) },
             'aria-label': '关掉这一路',
           }, '×'),
         ),
-        inputError && h('div', { style: { ...S.err, fontSize: 10 }, role: 'alert' }, inputError),
+        !compact && inputError && h('div', { style: { ...S.err, fontSize: 10 }, role: 'alert' }, inputError),
 
         // ── 画面区：占满格子剩下的全部高度 ──
-        h('div', { style: { ...S.stage, minHeight: 0, flex: '1 1 auto' } },
+        h('div', { style: { ...S.stage, minHeight: compact ? 0 : 120, flex: '1 1 auto' } },
           h('video', {
             ref: videoRef, style: S.video, controls: true, playsInline: true,
             'aria-label': '直播间画面',
             onClick: (e) => e.stopPropagation(),
           }),
-          // 弹幕 canvas 容器（只到画面底部信息条之上，避免被信息条盖住）
+          // 弹幕 canvas 容器
           h('div', {
             ref: layerRef,
             style: { position: 'absolute', inset: 0, zIndex: 1, pointerEvents: 'none', overflow: 'hidden' },
             'aria-hidden': 'true',
           }),
 
-          // 右上角：弹幕开关 + 画质菜单（并排，都不吃控制条）
-          danmakuToggle(ui, () => dm.setDanmakuEnabled(!ui.danmakuEnabled, player)),
-          qualityMenu({
+          // ── 正常尺寸下的浮层：画质 / 弹幕开关 / 状态 chip / 底部信息条 / 发弹幕 ──
+          !compact && danmakuToggle(ui, () => dm.setDanmakuEnabled(!ui.danmakuEnabled, player)),
+          !compact && qualityMenu({
             open: qnMenu, qn: shownQn, requested: qn,
             onToggle: () => setQnMenu((v) => !v),
             onPick: onQuality,
           }),
 
-          showChip && h('div', { style: S.chip }, statusText),
+          !compact && showChip && h('div', { style: S.chip }, statusText),
 
           // 阻塞态遮罩（取流中 / 出错 / 未开播）
           blocking && h('div', { style: S.overlay },
             h('div', { style: S.overlayCard },
-              // 空态不再显示引导语：房间号输入栏自己的 placeholder 已经说清楚了
-              // （用户 2026-12-03 要求删掉画面上的那四行文字）。这里只显示状态。
-              h('div', { style: { fontSize: 12 } }, statusText),
+              // 紧凑模式下状态文字也缩小，别在 9 路的小格子里占满屏
+              h('div', { style: { fontSize: compact ? 10 : 12 } }, statusText),
               ui.error && h('div', { style: { marginTop: 6, color: '#ffb4b4', fontSize: 11 } }, String(ui.error)),
               ui.status === 'error' && ui.retryable && h('button', {
                 style: { ...S.btn, marginTop: 8, height: 24 },
@@ -1457,8 +1514,9 @@ window.__ModuleLoader__.load({
             )),
 
           // ── 底部信息条（浮在画面内部，半透明黑底白字，不占布局） ──
-          // 有房间时才显示；单行放 标题 · 状态 · 弹幕状态，hover 展开细节。
-          hasRoom && h('div', {
+          // 紧凑模式不显示：9 路时它和发弹幕框会把画面下半截盖掉（用户 2026-12-03 截图）。
+          // 想看这些信息 → 点「⋯」打开面板，那里有完整版本。
+          !compact && hasRoom && h('div', {
             style: {
               // 底部留出原生控制条的高度（约 40px），不盖住它
               position: 'absolute', left: 0, right: 0, bottom: 40, zIndex: 2,
@@ -1484,10 +1542,8 @@ window.__ModuleLoader__.load({
             ui.note && h('div', { style: { color: '#ffd28a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: ui.note }, ui.note),
           ),
 
-          // ── 发弹幕（浮在画面内部、控制条之上） ──
-          // 只在**当前路**（active）且有房间 + 登录时出现：多宫格里每个格子都放
-          // 一个输入框会把画面盖满；只有用户点选的那一格才需要发弹幕。
-          hasRoom && login.isLogin && active && h('div', {
+          // ── 发弹幕（浮在画面内部、控制条之上；仅当前路 + 有房间 + 登录 + 非紧凑） ──
+          !compact && hasRoom && login.isLogin && active && h('div', {
             style: {
               position: 'absolute', left: 6, right: 6, bottom: 40 + 46, zIndex: 3,
               display: 'flex', gap: 4,
@@ -1515,9 +1571,97 @@ window.__ModuleLoader__.load({
               disabled: dmSending || !dmInput.trim(),
             }, dmSending ? '…' : '发送'),
           ),
+          !compact && dmSendError && h('div', {
+            style: { ...S.err, fontSize: 10, position: 'absolute', top: 26, left: 6, zIndex: 4, background: 'rgba(0,0,0,.6)', padding: '1px 6px', borderRadius: 3 },
+            role: 'alert',
+          }, dmSendError),
+
+          // ── 紧凑模式：「⋯」按钮 + 操作面板 ──
+          compact && h('button', {
+            style: S.cellMenuBtn,
+            onClick: (e) => { e.stopPropagation(); setPanelOpen((v) => !v) },
+            'aria-label': '这一路的操作',
+            title: '这一路的操作（发弹幕 / 画质 / 播放停止）',
+          }, panelOpen ? '×' : '⋯'),
+
+          compact && panelOpen && h('div', {
+            style: S.cellPanel,
+            onClick: (e) => e.stopPropagation(),
+          },
+            // 标题 + 状态（完整版信息都在这）
+            ui.room && ui.room.title && h('div', {
+              style: { color: '#fff', fontSize: 10, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              title: ui.room.title,
+            }, (ui.room.live ? '● ' : '○ ') + ui.room.title),
+            h('div', { style: { color: 'rgba(255,255,255,.75)', fontSize: 9, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+              statusText +
+              (ui.stream ? ' · ' + ui.stream.qnLabel + '(' + ui.stream.qn + ')' : '') +
+              ' · 弹幕 ' + danmakuStatusText(ui.danmakuStatus)),
+
+            // 房间号（可换台）
+            h('input', {
+              style: { ...S.input, height: 20, padding: '0 5px', fontSize: 10, background: '#222', color: '#fff', borderColor: '#555' },
+              value: roomInput,
+              placeholder: '输入房间号',
+              'aria-label': 'B 站直播间房间号',
+              onChange: (e) => { setRoomInput(e.target.value); if (inputError) setInputError('') },
+              onKeyDown: (e) => { if (e.key === 'Enter') { void onStart(); setPanelOpen(false) } },
+            }),
+            h('div', { style: { display: 'flex', gap: 3 } },
+              h('button', {
+                style: { ...S.btnPrimary, flex: '1 1 0', height: 20, padding: '0 4px', fontSize: 10 },
+                onClick: () => { void onStart(); setPanelOpen(false) },
+                disabled: ui.status === 'resolving',
+              }, '播放'),
+              h('button', {
+                style: { ...S.btn, flex: '1 1 0', height: 20, padding: '0 4px', fontSize: 10 },
+                onClick: () => { onStop(); setPanelOpen(false) },
+                disabled: ui.status === 'idle' && !player.roomId,
+              }, '停止'),
+              h('button', {
+                style: { ...S.btn, flex: '0 0 auto', height: 20, padding: '0 5px', fontSize: 10 },
+                onClick: () => onClose(cell.id),
+                title: '关掉这一路',
+              }, '×'),
+            ),
+
+            // 画质 + 弹幕开关
+            h('div', { style: { display: 'flex', gap: 3 } },
+              h('select', {
+                style: { ...S.select, flex: '1 1 0', height: 20, padding: '0 3px', fontSize: 10, background: '#222', color: '#fff', borderColor: '#555' },
+                value: String(shownQn), 'aria-label': '画质',
+                onChange: (e) => onQuality(e.target.value),
+              }, QN_CHOICES.map(([value, name]) =>
+                h('option', { key: value, value: String(value) }, name + ' ' + value))),
+              h('button', {
+                style: { ...S.btn, flex: '0 0 auto', height: 20, padding: '0 5px', fontSize: 10 },
+                onClick: () => dm.setDanmakuEnabled(!ui.danmakuEnabled, player),
+              }, ui.danmakuEnabled ? '弹幕开' : '弹幕关'),
+            ),
+
+            // 发弹幕
+            login.isLogin
+              ? h('div', { style: { display: 'flex', gap: 3 } },
+                  h('input', {
+                    style: { ...S.input, flex: '1 1 0', minWidth: 0, height: 20, padding: '0 5px', fontSize: 10, background: '#222', color: '#fff', borderColor: '#555' },
+                    value: dmInput,
+                    placeholder: '发弹幕…',
+                    'aria-label': '弹幕内容',
+                    disabled: dmSending,
+                    maxLength: 100,
+                    onChange: (e) => { setDmInput(e.target.value); if (dmSendError) setDmSendError('') },
+                    onKeyDown: (e) => { if (e.key === 'Enter') void onSend() },
+                  }),
+                  h('button', {
+                    style: { ...S.btnPrimary, flex: '0 0 auto', height: 20, padding: '0 5px', fontSize: 10 },
+                    onClick: () => onSend(),
+                    disabled: dmSending || !dmInput.trim(),
+                  }, dmSending ? '…' : '发送'),
+                )
+              : h('div', { style: { color: 'rgba(255,255,255,.5)', fontSize: 9 } }, '登录后可发弹幕'),
+            dmSendError && h('div', { style: { color: '#ffb4b4', fontSize: 9, lineHeight: 1.3 } }, dmSendError),
+          ),
         ),
-        // 发送错误压在画面顶部（不挡底部）
-        dmSendError && h('div', { style: { ...S.err, fontSize: 10, position: 'absolute', top: 26, left: 6, zIndex: 4, background: 'rgba(0,0,0,.6)', padding: '1px 6px', borderRadius: 3 } , role: 'alert' }, dmSendError),
       )
     }
 

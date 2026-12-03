@@ -536,7 +536,35 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
     /flex: '1 1 auto',\s*\n?\s*padding: 3, boxSizing: 'border-box'/.test(source))
   check('宫格容器单路/多路都 overflow:hidden',
     /display: 'flex', flexDirection: 'column', overflow: 'hidden' \}/.test(source) && /minHeight: 0, overflow: 'hidden',\s*\n\s*display: 'grid'/.test(source))
-  check('画面 minHeight:0（占满格子剩下高度）', /S\.stage, minHeight: 0, flex: '1 1 auto'/.test(source))
+  check('画面占满格子剩下高度（紧凑模式 minHeight:0，否则 120）',
+    /S\.stage, minHeight: compact \? 0 : 120, flex: '1 1 auto'/.test(source))
+
+  // ★ 9 路极限：格子小到阈值以下进「紧凑模式」，工具行与画面上所有浮层收起，
+  //   只留右上角「⋯」+ 点开的面板（发弹幕 / 画质 / 播放停止都在里面）。
+  //   用户 2026-12-03 截图：9 路时发弹幕框、标题、状态把画面挡得看不清。
+  check('按实测格子尺寸分流转紧凑模式（ResizeObserver，不猜格数）',
+    /COMPACT_W = 260/.test(source) && /COMPACT_H = 200/.test(source) &&
+    /new window\.ResizeObserver/.test(source) && /setCompact\(/.test(source))
+  check('紧凑模式收起工具行', /!compact && h\('div', \{ style: \{ \.\.\.S\.row/.test(source))
+  check('紧凑模式收起画质按钮 / 弹幕开关 / 状态 chip / 底部信息条 / 发弹幕框',
+    /!compact && danmakuToggle/.test(source) &&
+    /!compact && qualityMenu/.test(source) &&
+    /!compact && showChip/.test(source) &&
+    /!compact && hasRoom && h\('div', \{/.test(source) &&
+    /!compact && hasRoom && login\.isLogin && active && h\('div'/.test(source))
+  check('紧凑模式只留「⋯」按钮 + 操作面板',
+    /compact && h\('button'/.test(source) && /S\.cellMenuBtn/.test(source) &&
+    /compact && panelOpen && h\('div'/.test(source) && /S\.cellPanel/.test(source))
+  // 面板内容跨 ~78 行，用「区块提取」再判断，别用脆弱的字符跨度
+  const panelStart = source.indexOf("compact && panelOpen && h('div'")
+  const panelBlock = panelStart < 0 ? '' : source.slice(panelStart, panelStart + 4000)
+  check('紧凑面板里发弹幕仍然可用（登录时才有输入框）',
+    panelBlock.length > 0 && /placeholder: '发弹幕…'/.test(panelBlock))
+  check('紧凑面板里有画质 / 弹幕开关 / 播放停止关闭',
+    /'aria-label': '画质'/.test(panelBlock) &&
+    /弹幕开/.test(panelBlock) &&
+    /}, '停止'\)/.test(panelBlock) &&
+    /}, '播放'\)/.test(panelBlock))
   check('底部信息条浮在画面内部（absolute），不占布局', /底部信息条（浮在画面内部/.test(source) && /position: 'absolute', left: 0, right: 0, bottom: 40, zIndex: 2/.test(source))
   check('底部条给原生控制条留出 40px', /bottom: 40, zIndex: 2/.test(source))
   check('源码里不再有外置音量滑块（用 <video controls> 自带的）', !/'aria-label': '这一路的音量'/.test(source))
