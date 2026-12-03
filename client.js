@@ -167,6 +167,49 @@ window.__ModuleLoader__.load({
         fontSize: 10, color: 'var(--dsw-alias-label-secondary)',
         whiteSpace: 'nowrap', flexShrink: 0,
       },
+      // 悬停浮层：用 fixed 定位钉在入口下方，避开宿主 header 的 overflow 裁剪
+      // （overflow 只裁剪非 fixed 后代）。内容全部用主题 token，不写死颜色。
+      hoverPopover: {
+        position: 'fixed', zIndex: 40, width: 300, maxHeight: '60vh',
+        overflowY: 'auto', padding: 10, borderRadius: 8,
+        background: 'var(--dsw-alias-bg-layer-2)',
+        border: '1px solid var(--dsw-alias-border-l2)',
+        boxShadow: '0 8px 28px rgba(0,0,0,.32)',
+        color: 'var(--dsw-alias-label-primary)',
+        font: '12px/1.5 system-ui, -apple-system, sans-serif',
+      },
+      hoverGroupTitle: {
+        fontSize: 11, color: 'var(--dsw-alias-label-secondary)',
+        margin: '4px 2px 6px',
+      },
+      hoverItem: {
+        display: 'flex', alignItems: 'center', gap: 8,
+        width: '100%', boxSizing: 'border-box', textAlign: 'left',
+        padding: '5px 6px', marginBottom: 4, borderRadius: 6, cursor: 'pointer',
+        border: 'none', background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)', font: 'inherit',
+      },
+      hoverAvatar: { position: 'relative', width: 24, height: 24, flex: '0 0 auto' },
+      hoverAvatarImg: { width: 24, height: 24, borderRadius: '50%', objectFit: 'cover', display: 'block' },
+      hoverName: {
+        flex: '1 1 auto', minWidth: 0,
+        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+      },
+      hoverTitle: {
+        flex: '0 1 120px', minWidth: 0, fontSize: 10,
+        color: 'var(--dsw-alias-label-secondary)',
+        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+      },
+      hoverDot: {
+        width: 8, height: 8, borderRadius: '50%', flex: '0 0 auto',
+        background: 'var(--dsw-alias-state-error-primary)',
+      },
+      hoverEmpty: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', padding: '4px 2px' },
+      hoverFooter: {
+        marginTop: 6, paddingTop: 6, fontSize: 10,
+        borderTop: '1px solid var(--dsw-alias-border-l1)',
+        color: 'var(--dsw-alias-label-secondary)',
+      },
       // 高度跟随可用空间，最低 120px；root 可滚动，所以浮窗拉小时不会把状态裁没
       stage: {
         position: 'relative', flex: '1 1 auto', minHeight: 120, width: '100%',
@@ -2110,6 +2153,25 @@ window.__ModuleLoader__.load({
       return { list: rows.slice(0, limit), total: rows.length }
     }
 
+    /**
+     * 悬停浮层用：**全部**在播主播（不限 5 个），另带轮播中。
+     * 与 `pickLiveEntries` 分开，是因为顶部只放得下 5 个头像，
+     * 而悬停浮层要展示"当前所有在播主播"（用户 2026-12-03 需求）。
+     */
+    function hoverLiveGroups(statuses) {
+      const live = []
+      const rotation = []
+      for (const [mid, row] of Object.entries(statuses || {})) {
+        if (!row) continue
+        const item = { ...row, mid: String(row.mid || mid) }
+        const status = Number(row.live_status) || 0
+        if (status === 1) live.push(item)
+        else if (status === 2) rotation.push(item)
+      }
+      live.sort((a, b) => (Number(b.online) || 0) - (Number(a.online) || 0))
+      return { live, rotation }
+    }
+
     /** 找当前会话里本插件的 tab 并聚焦；没有就打开一个。 */
     function focusOrOpenLiveTab(right) {
       if (!right) return
@@ -2143,6 +2205,14 @@ window.__ModuleLoader__.load({
         const [state, setState] = React.useState({
           ready: false, isLogin: false, statuses: {}, note: '',
         })
+        // 悬停浮层（用户 2026-12-03：鼠标停在「看直播」/头像上，下方展示全部在播主播）
+        const [hoverOpen, setHoverOpen] = React.useState(false)
+        const [hoverPos, setHoverPos] = React.useState(null)
+        const wrapRef = React.useRef(null)
+        const closeTimer = React.useRef(null)
+        const refreshRef = React.useRef(null)
+        /** 悬停强制刷新的节流：反复进出顶部栏不能每次都打 B 站（force=1 会绕缓存） */
+        const lastHoverRefresh = React.useRef(0)
 
         React.useEffect(() => {
           let alive = true
@@ -2168,6 +2238,7 @@ window.__ModuleLoader__.load({
               }
             } catch { /* 顶部栏不打扰用户，等下一轮 */ }
           }
+          refreshRef.current = refresh
           void refresh(false)
           timer = setInterval(() => { void refresh(true) }, HEADER_POLL_MS)
           const onVisibility = () => {
@@ -2185,13 +2256,111 @@ window.__ModuleLoader__.load({
         }, [])
 
         const live = pickLiveEntries(state.statuses)
-        const openPanel = () => focusOrOpenLiveTab(getRight())
+        const groups = hoverLiveGroups(state.statuses)
 
-        return h('div', { style: S.headerEntry },
+        function clearClose() {
+          if (closeTimer.current !== null) {
+            clearTimeout(closeTimer.current)
+            closeTimer.current = null
+          }
+        }
+
+        /** 鼠标进入入口：立即展开，并按入口位置把浮层钉在它下面。 */
+        function openHover() {
+          clearClose()
+          const el = wrapRef.current
+          if (el && typeof el.getBoundingClientRect === 'function') {
+            const r = el.getBoundingClientRect()
+            const viewport = (typeof window !== 'undefined' && window.innerWidth) || 0
+            setHoverPos({
+              top: Math.round(r.bottom + 6),
+              right: Math.max(8, Math.round(viewport - r.right)),
+            })
+          }
+          setHoverOpen(true)
+          // 悬停时强制刷一次状态，避免"刚开播还要等 60 秒"。
+          // 10 秒节流：反复移进移出不能每次 force 打一次 B 站。
+          const now = Date.now()
+          if (refreshRef.current && now - lastHoverRefresh.current > 10000) {
+            lastHoverRefresh.current = now
+            refreshRef.current(true)
+          }
+        }
+
+        /** 鼠标离开：留 220ms，方便从按钮移动到浮层里。 */
+        function scheduleClose() {
+          clearClose()
+          closeTimer.current = setTimeout(() => {
+            closeTimer.current = null
+            setHoverOpen(false)
+          }, 220)
+        }
+
+        React.useEffect(() => () => clearClose(), [])
+
+        const openPanel = () => focusOrOpenLiveTab(getRight())
+        const playEntry = (item) => {
+          if (!item || !item.roomId) return
+          focusOrOpenLiveTab(getRight())
+          requestOpenRoom({
+            mid: String(item.mid || ''),
+            roomId: String(item.roomId || ''),
+            uname: item.uname || '',
+          })
+          setHoverOpen(false)
+        }
+
+        const row = (item) => {
+          const name = String(item.uname || '') || String(item.mid || '')
+          const title = String(item.title || '')
+          return h('button', {
+            key: 'hover-' + String(item.mid),
+            style: S.hoverItem,
+            title: name + (title ? ' · ' + title : ''),
+            onClick: () => playEntry(item),
+          },
+            h('span', { style: S.hoverAvatar },
+              item.face
+                ? h('img', { src: item.face, alt: '', style: S.hoverAvatarImg })
+                : h('span', {
+                    style: {
+                      ...S.hoverAvatarImg, display: 'block', textAlign: 'center', lineHeight: '24px',
+                      background: 'var(--dsw-alias-bg-layer-2)', fontSize: 10,
+                      color: 'var(--dsw-alias-label-secondary)',
+                    },
+                  }, '播'),
+              h('span', { style: S.headerDot }),
+            ),
+            h('span', { style: S.hoverName }, name),
+            title ? h('span', { style: S.hoverTitle }, title) : null,
+          )
+        }
+
+        const hoverBody = !state.isLogin
+          ? h('div', { style: S.hoverEmpty }, '登录 B 站后，这里会列出所有正在直播的主播')
+          : (groups.live.length + groups.rotation.length === 0
+              ? h('div', { style: S.hoverEmpty }, '关注的主播当前都不在直播')
+              : [
+                  groups.live.length > 0 && h('div', { key: 'live' },
+                    h('div', { style: S.hoverGroupTitle }, '正在直播（' + groups.live.length + '）'),
+                    groups.live.map(row),
+                  ),
+                  groups.rotation.length > 0 && h('div', { key: 'rotation' },
+                    h('div', { style: S.hoverGroupTitle }, '轮播中（' + groups.rotation.length + '）'),
+                    groups.rotation.map(row),
+                  ),
+                ])
+
+        return h('div', {
+          ref: wrapRef,
+          style: S.headerEntry,
+          onMouseEnter: openHover,
+          onMouseLeave: scheduleClose,
+        },
           h('button', {
             style: S.headerEntryBtn,
             onClick: openPanel,
-            title: '打开 B 站直播面板',
+            title: '打开 B 站直播面板；鼠标悬停可看全部在播主播',
           }, '看直播'),
           live.list.map((entry) => {
             const label = entry.uname + (entry.title ? ' · ' + entry.title : '')
@@ -2200,14 +2369,7 @@ window.__ModuleLoader__.load({
               style: S.headerAvatar,
               title: label,
               'aria-label': label,
-              onClick: () => {
-                focusOrOpenLiveTab(getRight())
-                requestOpenRoom({
-                  mid: String(entry.mid),
-                  roomId: String(entry.roomId || ''),
-                  uname: entry.uname || '',
-                })
-              },
+              onClick: () => playEntry(entry),
             },
               entry.face
                 ? h('img', {
@@ -2228,9 +2390,19 @@ window.__ModuleLoader__.load({
           live.total > live.list.length
             ? h('span', {
                 style: S.headerMore,
-                title: '还有 ' + (live.total - live.list.length) + ' 位在播',
+                title: '还有 ' + (live.total - live.list.length) + ' 位在播，悬停查看全部',
               }, '+' + (live.total - live.list.length))
             : null,
+
+          // ── 悬停浮层：全部在播主播 ──
+          hoverOpen && h('div', {
+            style: { ...S.hoverPopover, top: hoverPos ? hoverPos.top : 40, right: hoverPos ? hoverPos.right : 8 },
+            onMouseEnter: clearClose,
+            onMouseLeave: scheduleClose,
+          },
+            hoverBody,
+            state.isLogin && h('div', { style: S.hoverFooter }, '点击任意主播，直接在右侧面板开播'),
+          ),
         )
       }
       return LiveNowEntry
@@ -3008,7 +3180,7 @@ window.__ModuleLoader__.load({
         findReusableCell, requestCellPlay,
         // M5.1：顶部栏在播头像
         pickLiveEntries, MAX_HEADER_AVATARS, HEADER_POLL_MS, HEADER_SLOT, HEADER_ENTRY_ID,
-        takePendingRooms, requestOpenRoom,
+        takePendingRooms, requestOpenRoom, hoverLiveGroups,
       },
       apply(ctx) {
         // ── 1. 注册 tab 类型 ──

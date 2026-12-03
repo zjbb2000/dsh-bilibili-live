@@ -489,6 +489,37 @@ console.log('M5.1：顶部栏入口 / 在播头像（纯函数 + 静态契约）
     /addEventListener\(AUTH_EVENT/.test(source))
 }
 
+console.log('M5.4：顶部栏悬停展示全部在播主播（纯函数 + 静态契约）')
+{
+  const { hoverLiveGroups } = mod.__test__
+  const source = readFileSync(CLIENT, 'utf8')
+
+  const statuses = {
+    1: { live_status: 1, online: 10, uname: 'A', face: 'a', roomId: '101' },
+    2: { live_status: 1, online: 500, uname: 'B', face: 'b', roomId: '102' },
+    3: { live_status: 1, online: 50, uname: 'C', face: 'c', roomId: '103' },
+    4: { live_status: 0, online: 0, uname: 'D', face: 'd', roomId: '104' },
+    5: { live_status: 2, online: 0, uname: 'E', face: 'e', roomId: '105' },
+    6: { live_status: 1, online: 20, uname: 'F', face: 'f', roomId: '106' },
+    7: { live_status: 1, online: 30, uname: 'G', face: 'g', roomId: '107' },
+  }
+  const g = hoverLiveGroups(statuses)
+  check('悬停浮层含全部在播（不受 5 个头像上限限制）', g.live.length === 5, String(g.live.length))
+  check('在播按人气降序', g.live.map((e) => e.uname).join(',') === 'B,C,G,F,A', g.live.map((e) => e.uname).join(','))
+  check('轮播中单独一组', g.rotation.length === 1 && g.rotation[0].uname === 'E')
+  check('未播不进悬停浮层', g.live.concat(g.rotation).every((e) => e.uname !== 'D'))
+  check('空状态不崩', hoverLiveGroups(undefined).live.length === 0 && hoverLiveGroups({}).rotation.length === 0)
+
+  check('入口监听 mouseenter/mouseleave', /onMouseEnter: openHover/.test(source) && /onMouseLeave: scheduleClose/.test(source))
+  check('浮层用 fixed 定位（避开 header 裁剪）', /position: 'fixed', zIndex: 40/.test(source))
+  check('悬停时强制刷新一次状态（10s 节流）',
+    /now - lastHoverRefresh\.current > 10000/.test(source) && /refreshRef\.current\(true\)/.test(source))
+  check('离开延迟 220ms 关闭（能移进浮层）', /closeTimer\.current = setTimeout\([\s\S]{0,180}, 220\)/.test(source))
+  check('浮层按全部在播分组渲染', /hoverLiveGroups\(state\.statuses\)/.test(source) &&
+    /'正在直播（' \+ groups\.live\.length/.test(source) && /groups\.rotation\.map\(row\)/.test(source))
+  check('点浮层里的主播复用同一条开播链路', /const playEntry = \(item\)[\s\S]{0,320}requestOpenRoom/.test(source))
+}
+
 console.log('弹幕层：关掉的语义必须是「彻底关掉」')
 {
   const source = readFileSync(CLIENT, 'utf8')
