@@ -365,6 +365,40 @@ console.log('M4 宫格几何（gridMetrics 纯函数，算错了布局就乱）'
   check('脏值（9）兜底回 1', readLayoutPref() === 1)
 }
 
+console.log('M5：关注列表分组 / 去重 / 满 9 格（纯函数）')
+{
+  const { groupFollowings, findCellByRoom, canOpenMore, FOLLOW_STATUS_TTL, FOLLOW_LIST_TTL } = mod.__test__
+
+  const entries = [
+    { mid: '1', uname: 'A' }, { mid: '2', uname: 'B' },
+    { mid: '3', uname: 'C' }, { mid: '4', uname: 'D' },
+  ]
+  const statuses = {
+    1: { live_status: 1, roomId: '22637261', title: '在播' },
+    2: { live_status: 2, roomId: '5440', title: '轮播' },
+    3: { live_status: 0, roomId: '1024', title: '未播' },
+  }
+  const groups = groupFollowings(entries, statuses)
+  check('三态分组：在播 1 位', groups.live.length === 1 && groups.live[0].uname === 'A')
+  check('三态分组：轮播 1 位', groups.rotation.length === 1 && groups.rotation[0].uname === 'B')
+  check('三态分组：未播 2 位（缺状态按未播）',
+    groups.offline.length === 2 && groups.offline.map((e) => e.uname).join(',') === 'C,D')
+  check('分组带出 roomId / 标题', groups.live[0].roomId === '22637261' && groups.live[0].title === '在播')
+  check('分组不改入参', entries[0].live_status === undefined)
+
+  const cells = [
+    { id: 'c1', roomInput: '22637261', channel: { player: { roomId: '' } } },
+    { id: 'c2', roomInput: '', channel: { player: { roomId: '5440' } } },
+  ]
+  check('重复主播：按 roomInput 找到已开格', findCellByRoom(cells, '22637261').id === 'c1')
+  check('重复主播：按 player.roomId 找到已开格', findCellByRoom(cells, '5440').id === 'c2')
+  check('没开过的主播返回 null', findCellByRoom(cells, '1024') === null)
+  check('空 roomId 不算重复', findCellByRoom(cells, '0') === null)
+  check('8 格还能开', canOpenMore(new Array(8).fill({})) === true)
+  check('9 格不能再开', canOpenMore(new Array(9).fill({})) === false)
+  check('状态轮询 60s / 列表缓存 10min', FOLLOW_STATUS_TTL === 60000 && FOLLOW_LIST_TTL === 600000)
+}
+
 console.log('弹幕层：关掉的语义必须是「彻底关掉」')
 {
   const source = readFileSync(CLIENT, 'utf8')
@@ -424,7 +458,24 @@ console.log('M4 多路（返工：tab 内宫格）：静态契约')
   check('单路才全尺寸；多格选「单路」也是竖排（不吞掉第二格）',
     /const single = cells\.length === 1/.test(source))
   check('openTab 时可带 roomId 参数并被填进第一格', /navigationRoomId\(navigation\)/.test(source))
-  check('登录态在容器级（所有格子共享一个账号）', /login\.isLogin[\s\S]{0,400}onLogin/.test(source))
+  check('登录态在容器级（所有格子共享一个账号）', /login\.isLogin[\s\S]{0,1200}onLogin/.test(source))
+  // M5：登录后按钮变成头像 + 昵称，点开关注下拉栏（不再是点一下直接退出）
+  check('M5：登录后按钮打开关注下拉栏', /onClick: toggleFollowing/.test(source) && /login\.isLogin/.test(source))
+  check('M5：下拉栏分「正在直播 / 轮播中 / 暂未直播」三组',
+    /'正在直播'/.test(source) && /'轮播中'/.test(source) && /'暂未直播'/.test(source))
+  check('M5：下拉栏打开时强制刷新 + 60s 轮询',
+    /loadStatuses\(true\)/.test(source) && /setInterval\([\s\S]{0,120}loadStatuses\(true\)/.test(source))
+  check('M5：下拉栏关闭 / 不可见 / 卸载都停止轮询，恢复可见后重启',
+    /stopFollowPoll\(\)/.test(source) &&
+    /if \(!visible\) \{[\s\S]{0,80}stopFollowPoll\(\)/.test(source) &&
+    /else if \(followingOpen\)[\s\S]{0,120}setInterval/.test(source))
+  check('M5：满 9 格不开新格，重复主播只高亮（按 mid 也去重）',
+    /if \(!canOpenMore\(cellsRef\.current\.list\)\)/.test(source) &&
+    /findCellByRoom\(cellsRef\.current\.list, roomId, entry\.mid\)/.test(source) &&
+    /String\(c\.mid \|\| ''\) === anchor/.test(source))
+  check('M5：回放格子不滚直播弹幕', /player\.mode !== 'replay'/.test(source))
+  check('M5：/play-url 返回 offline 时客户端走 /replay',
+    /data\.reason === 'offline'/.test(source) && /apiGet\('\/replay'/.test(source))
   // 宫格几何是纯函数，下面单独驱动
   check('宫格几何抽成纯函数 gridMetrics', /function gridMetrics\(count, cols\)/.test(source))
 }
@@ -481,10 +532,11 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
   // 登录
   check('挂载时查登录态', /apiGet\('\/auth\/status'\)/.test(source))
   check('有扫码登录入口', /onClick: onLogin/.test(source))
-  check('有退出登录入口', /onClick: onLogout/.test(source))
+  check('有退出登录入口（M5：在下拉栏底部）', /onClick:.*onLogout/.test(source))
   check('登录轮询 /auth/poll', /apiGet\('\/auth\/poll'/.test(source))
   check('登录二维码用 <img> 显示 data URL', /loginDialog\.png/.test(source) && /alt: '登录二维码'/.test(source))
-  check('卸载时清轮询定时器', /React\.useEffect\(\(\) => \(\) => stopPoll\(\)/.test(source))
+  check('卸载时清轮询定时器（登录轮询 + M5 关注轮询）',
+    /React\.useEffect\(\(\) => \(\) => \{ stopPoll\(\); stopFollowPoll\(\) \}/.test(source))
   // 登录成功后重连弹幕 + 重新取流（M4 返工：对所有在播的格子做，play 走各自 channel）
   check('登录成功后所有在播格子重连弹幕 + 重新取流',
     /登录态变了 → 所有在播的格子[\s\S]{0,200}for \(const c of cellsRef\.current\.list\)[\s\S]{0,120}c\.dm\.disconnectDanmaku\(\)[\s\S]{0,120}c\.channel\.play\(/.test(source))
@@ -501,9 +553,9 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
   check('发弹幕失败不清空草稿（§5.8）',
     /失败不清空草稿/.test(source) && !/setDmInput\(''\)[\s\S]{0,80}catch/.test(source))
   // 紧凑布局（用户 2026-12-02）：工具栏 = 布局 / 新开一路 / 编码 / 登录
-  check('工具栏有布局选择 / 新开一路 / 编码 / 登录',
+  check('工具栏有布局选择 / 新开一路 / 编码 / 登录或头像',
     /── 工具栏：布局 \/ 新开一路 \/ 编码 \/ 登录 ──/.test(source) &&
-    /onClick: onLogin/.test(source) && /onClick: onLogout/.test(source))
+    /onClick: onLogin/.test(source) && /onClick: toggleFollowing/.test(source))
   check('编码在工具栏统一生效（aria-label 写明"所有格子统一"）',
     /'aria-label': '编码（所有格子统一）'/.test(source))
   check('改编码对所有在播格子重取流',
@@ -551,7 +603,7 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
   check('紧凑模式收起工具行', /!compact && h\('div', \{ style: \{ \.\.\.S\.row/.test(source))
   check('紧凑模式收起画质按钮 / 弹幕开关 / 状态 chip / 底部信息条 / 发弹幕框',
     /!compact && danmakuToggle/.test(source) &&
-    /!compact && qualityMenu/.test(source) &&
+    /!compact && ui\.mode !== 'replay' && qualityMenu/.test(source) &&
     /!compact && showChip/.test(source) &&
     /!compact && hasRoom && h\('div', \{/.test(source) &&
     /!compact && hasRoom && login\.isLogin && active && h\('div'/.test(source))

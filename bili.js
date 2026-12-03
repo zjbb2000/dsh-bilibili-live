@@ -923,6 +923,198 @@ export function buildDanmakuSendParams(roomId, msg, cred, opts = {}) {
   }
 }
 
+// ══════════════════════════════════════════════════════════════════════
+// M5 · 关注列表 / 批量开播状态 / 点播回放（纯函数 + fetch）
+//
+// 2026-12-03 实测固定（已写回 dsh-bili-live-plan.md §6.5「实测结论」）：
+//   - live_status=1 才有直播流；0/2 的 getRoomPlayInfo 全部 playurl_info:null；
+//   - 官方页面下播/轮播不内联播视频，回放是空间里的普通视频稿件；
+//   - /x/player/playurl?fnval=0 直接返回 durl（mp4），原生 <video> 可播；
+//   - get_status_info_by_uids 免 Cookie，可批量查开播状态。
+// ══════════════════════════════════════════════════════════════════════
+
+/** live_status 三态 → UI 状态。自检钉死。 */
+export function liveStatusMode(value) {
+  const n = Number(value)
+  if (n === 1) return 'live'
+  if (n === 2) return 'rotation'
+  return 'offline'
+}
+
+/** 按 batchSize 分批；mid 转字符串、去重、丢非法值。 */
+export function chunkMids(mids, batchSize = 100) {
+  const size = Number.isFinite(batchSize) && batchSize > 0 ? Math.floor(batchSize) : 100
+  const seen = new Set()
+  const list = []
+  for (const raw of Array.isArray(mids) ? mids : []) {
+    const mid = String(raw)
+    if (!/^\d{1,20}$/.test(mid) || seen.has(mid)) continue
+    seen.add(mid)
+    list.push(mid)
+  }
+  const out = []
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size))
+  return out
+}
+
+/** 把 get_status_info_by_uids 的一条 data 值归一化；自检钉死三态映射。 */
+export function normalizeLiveStatus(row) {
+  if (!row || typeof row !== 'object') return null
+  const mid = String(row.uid ?? '')
+  const live_status = Number(row.live_status) || 0
+  return {
+    mid,
+    live_status,
+    mode: liveStatusMode(live_status),
+    roomId: String(row.room_id ?? ''),
+    title: String(row.title ?? ''),
+    uname: String(row.uname ?? ''),
+    face: String(row.face ?? ''),
+    cover: String(row.cover_from_user ?? ''),
+    online: Number(row.online) || 0,
+  }
+}
+
+/** 组装带 WBI 签名的 API URL（GET；参数按 signWbi 的排序规则）。 */
+export function signedApiUrl(base, params, mixinKeyStr, wts) {
+  const signed = signWbi(params, mixinKeyStr, wts)
+  return base + '?' + signed.query + '&w_rid=' + signed.w_rid
+}
+
+/**
+ * 批量查开播状态。免 Cookie（实测），GET，每次最多 100 个 mid。
+ * @returns {Promise<Record<string, object>>} mid → 归一化状态
+ */
+export async function fetchLiveStatuses(mids) {
+  const out = {}
+  for (const batch of chunkMids(mids)) {
+    const qs = new URLSearchParams()
+    for (const mid of batch) qs.append('uids[]', mid)
+    const res = await fetch(
+      'https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids?' + qs.toString(),
+      { headers: channelHeaders('web'), signal: AbortSignal.timeout(12000) },
+    )
+    const body = await res.json()
+    if (body.code !== 0) throw new Error('批量状态失败：code=' + body.code + ' ' + (body.message || ''))
+    for (const [mid, row] of Object.entries(body.data || {})) {
+      const item = normalizeLiveStatus({ ...row, uid: row.uid ?? mid })
+      if (item) out[mid] = item
+    }
+  }
+  return out
+}
+
+/** 拉关注列表一页（WBI 签名 + Cookie）。ps 实测可用 50。 */
+export async function fetchFollowingPage(mid, page, pageSize, cookie) {
+  const keys = await fetchWbiKeys(cookie)
+  // ★ 2026-12-03 实测：/x/relation/followings/wbi 是 404，正确路径是无 /wbi 的旧路径
+  //   （签名仍用 WBI 的 w_rid/wts 拼在 query 上，报错语义与官方一致）。
+  const url = signedApiUrl('https://api.bilibili.com/x/relation/followings', {
+    vmid: String(mid), pn: String(page), ps: String(pageSize), order: 'desc',
+  }, mixinKey(keys.imgKey, keys.subKey))
+  const res = await fetch(url, {
+    headers: { ...channelHeaders('web'), Referer: 'https://space.bilibili.com/' + mid, Cookie: cookie },
+    signal: AbortSignal.timeout(12000),
+  })
+  const body = await res.json()
+  if (body.code !== 0) {
+    if (body.code === -101 || body.code === -352) {
+      const error = new Error('关注列表需要登录或触发风控：code=' + body.code)
+      error.reason = body.code === -101 ? 'unauthenticated-bili' : 'risk-control'
+      throw error
+    }
+    throw new Error('关注列表失败：code=' + body.code + ' ' + (body.message || ''))
+  }
+  const list = (((body.data || {}).list || {}))
+  return {
+    entries: (list.list || []).map((row) => ({
+      mid: String(row.mid ?? ''),
+      uname: String(row.uname ?? ''),
+      face: String(row.face ?? ''),
+      sign: String(row.sign ?? ''),
+    })),
+    total: Number(list.total) || 0,
+  }
+}
+
+/** 拉全部关注（分页上限 maxPages 页，防无限拉）。 */
+export async function fetchFollowings(mid, cookie, opts = {}) {
+  const pageSize = Number(opts.pageSize) > 0 ? Math.floor(opts.pageSize) : 50
+  const maxPages = Number(opts.maxPages) > 0 ? Math.floor(opts.maxPages) : 10
+  const entries = []
+  let total = 0
+  for (let page = 1; page <= maxPages; page += 1) {
+    const result = await fetchFollowingPage(mid, page, pageSize, cookie)
+    total = result.total
+    entries.push(...result.entries)
+    if (entries.length >= total || result.entries.length < pageSize) break
+  }
+  return { entries, total, truncated: total > entries.length }
+}
+
+/** 从空间稿件列表里挑最近一场「直播回放」稿件；挑不到就取第一条并标记。 */
+export function pickReplayArchive(vlist) {
+  const list = Array.isArray(vlist) ? vlist : []
+  const replay = list.find((v) => /直播回放|回放|录播/.test(String(v.title || '')))
+  if (replay) return { bvid: String(replay.bvid || ''), title: String(replay.title || ''), kind: 'replay' }
+  if (list.length === 0) return null
+  return { bvid: String(list[0].bvid || ''), title: String(list[0].title || ''), kind: 'archive' }
+}
+
+/**
+ * 找最近一场点播回放并拿可播 durl。
+ * 2026-12-03 实测：机房 IP 上 x/space/wbi/arc/search 会 412/-352；
+ * 用户自己网络 + 登录 Cookie 下可用。失败时明确返回 reason，不猜。
+ */
+export async function resolveReplay(uid, cookie, opts = {}) {
+  const keys = await fetchWbiKeys(cookie)
+  const mix = mixinKey(keys.imgKey, keys.subKey)
+  const searchUrl = signedApiUrl('https://api.bilibili.com/x/space/wbi/arc/search', {
+    mid: String(uid), ps: '10', pn: '1', order: 'pubdate', platform: 'web', web_location: '1550101',
+  }, mix, opts.wts)
+  const searchRes = await fetch(searchUrl, {
+    headers: { ...channelHeaders('web'), Referer: 'https://space.bilibili.com/' + uid + '/video', Cookie: cookie },
+    signal: AbortSignal.timeout(12000),
+  })
+  const searchBody = await searchRes.json()
+  if (searchBody.code !== 0 || searchRes.status !== 200) {
+    const error = new Error('回放列表获取失败：code=' + searchBody.code + ' ' + (searchBody.message || searchRes.status))
+    error.reason = searchRes.status === 412 || searchBody.code === -352 ? 'risk-control' : 'risk-control'
+    throw error
+  }
+  const picked = pickReplayArchive(searchBody.data && searchBody.data.list && searchBody.data.list.vlist)
+  if (!picked || !picked.bvid) {
+    const error = new Error('该主播暂无可播放的直播回放')
+    error.reason = 'no-replay'
+    throw error
+  }
+  const viewRes = await fetch('https://api.bilibili.com/x/web-interface/view?bvid=' + picked.bvid, {
+    headers: { ...channelHeaders('web'), Referer: 'https://www.bilibili.com/', Cookie: cookie },
+    signal: AbortSignal.timeout(12000),
+  })
+  const viewBody = await viewRes.json()
+  if (viewBody.code !== 0 || !viewBody.data) throw new Error('回放稿件信息失败：code=' + viewBody.code)
+  const cid = viewBody.data.cid
+  const playRes = await fetch(
+    'https://api.bilibili.com/x/player/playurl?bvid=' + picked.bvid + '&cid=' + cid +
+      '&qn=64&fnval=0&fnver=0&fourk=0',
+    { headers: { ...channelHeaders('web'), Referer: 'https://www.bilibili.com/video/' + picked.bvid, Cookie: cookie },
+      signal: AbortSignal.timeout(12000) },
+  )
+  const playBody = await playRes.json()
+  if (playBody.code !== 0) throw new Error('回放取流失败：code=' + playBody.code)
+  const durl = playBody.data && playBody.data.durl && playBody.data.durl[0]
+  if (!durl || !durl.url) {
+    const error = new Error('回放没有可播放的 durl')
+    error.reason = 'no-replay'
+    throw error
+  }
+  return {
+    bvid: picked.bvid, cid, title: picked.title, archiveKind: picked.kind,
+    url: durl.url, format: 'mp4', size: Number(durl.size) || 0,
+  }
+}
+
 /**
  * 发弹幕。返回归一化结果。
  *

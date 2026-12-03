@@ -41,7 +41,16 @@ window.__ModuleLoader__.load({
      */
     async function apiGet(path, params) {
       const { prefix } = config()
-      const qs = new URLSearchParams(params || {})
+      // M5：/following/status 需要重复参数 mid=1&mid=2，URLSearchParams 的对象形式
+      // 会把数组拼成逗号串（后端 getAll 读不到），这里手工展开一次。
+      const qs = new URLSearchParams()
+      for (const [key, value] of Object.entries(params || {})) {
+        if (Array.isArray(value)) {
+          for (const item of value) qs.append(key, String(item))
+        } else {
+          qs.set(key, String(value))
+        }
+      }
       const res = await fetch(prefix + path + '?' + qs.toString(), {
         headers: { accept: 'application/json' },
         credentials: 'same-origin',
@@ -420,6 +429,7 @@ window.__ModuleLoader__.load({
         hls: null,
         roomId: '',
         room: null,          // /room 的结果（标题、开播状态）
+        mode: 'live',        // M5: live | rotation | offline | replay
         stream: null,        // 当前已取到的流信息
         qn: 10000,
         codec: 0,            // 0=AVC 1=HEVC
@@ -452,6 +462,7 @@ window.__ModuleLoader__.load({
         },
         reset() {
           this.clearNotes()
+          this.mode = 'live'
           this.stream = null
           for (const fn of this.subscribers) {
             fn({ status: 'idle', stream: null, room: null, error: null, note: null, retryable: false, hevcBlocked: this.hevcBlocked })
@@ -519,6 +530,12 @@ window.__ModuleLoader__.load({
         player.gen += 1
         const gen = player.gen
         const switchingRoom = player.roomId !== roomId
+        // M5：回放用原生 <video src>，不经过 hls.js；换画质/编码/房间时
+        // 必须先卸掉旧的 mp4，否则两次 src 赋值会 race（画面卡在旧一场）。
+        if (player.mode === 'replay' || switchingRoom) {
+          if (video.src) { video.removeAttribute('src'); video.load() }
+          player.hls && (() => { try { player.hls.destroy() } catch { /* 忽略 */ } player.hls = null })()
+        }
         player.roomId = roomId
         player.suppressEvents = true
         player.clearNotes()
@@ -528,10 +545,12 @@ window.__ModuleLoader__.load({
           destroyHls()
           player.stream = null
           player.room = null
+          player.mode = 'live'
         }
 
         player.emit({
           status: 'resolving',
+          mode: player.mode,
           stream: switchingRoom ? null : player.stream,
           room: switchingRoom ? null : player.room,
           error: null,
@@ -573,7 +592,56 @@ window.__ModuleLoader__.load({
         if (room) player.emit({ room })
 
         if (!data.ok) {
-          // 未开播是一个正常状态，不该显示成上游报错串
+          // M5：live_status=0/2 实测无 playurl，Host 返回 reason:'offline'，
+          // 客户端接着调 /replay 拿点播回放（对齐官方页面"往期回放"）。
+          if (data.reason === 'offline') {
+            const mode = data.mode || 'offline'
+            player.mode = mode
+            if (room) player.emit({ room })
+            try {
+              const replay = await apiGet('/replay', { roomId })
+              if (gen !== player.gen) return
+              if (replay && replay.ok) {
+                player.mode = 'replay'
+                player.stream = replay.stream
+                player.emit({
+                  status: 'loading', stream: replay.stream, mode: 'replay',
+                  room: room || data.room || null,
+                  error: null, retryable: false,
+                  note: replay.title
+                    ? (replay.archiveKind === 'replay' ? '回放中：' : '最近稿件：') + replay.title
+                    : '回放中',
+                })
+                // 回放是点播：不需要直播弹幕，也不需要看门狗的直播恢复；
+                // 用原生 <video> 直接挂 mp4 durl（fnval=0 实测可播）。
+                player.suppressEvents = false
+                const mp4 = replay.stream.url
+                if (video.canPlayType('video/mp4')) {
+                  video.src = mp4
+                  video.play().catch(() => {
+                    player.emit({ status: 'paused', note: '浏览器拦截了自动播放，请点画面上的播放键' })
+                  })
+                  return
+                }
+                player.emit({ status: 'error', error: '当前浏览器不支持 MP4 回放', retryable: false })
+                return
+              }
+              player.emit({
+                status: 'offline',
+                error: null, retryable: false,
+                note: replay && replay.reason === 'no-replay'
+                  ? '该主播暂无可播放的回放'
+                  : (replay && replay.error) || (mode === 'rotation' ? '该直播间正在轮播，暂无回放' : '该房间当前未开播'),
+              })
+              return
+            } catch (e) {
+              if (gen !== player.gen) return
+              player.emit({ status: 'offline', error: null, retryable: false,
+                note: '获取回放失败（可能是 B 站风控，稍后重试）：' + String((e && e.message) || e) })
+              return
+            }
+          }
+          // 未开播是一个正常状态，不该显示成上游报错串（M4 老路径兜底）
           if (room && room.live === false) {
             player.suppressEvents = false
             player.emit({
@@ -587,16 +655,17 @@ window.__ModuleLoader__.load({
           player.suppressEvents = false
           if (data.unauthenticated) {
             // 重试没有意义 —— 这个页面没通过 DSH 的登录校验，只能从主窗口重开
-            player.emit({ status: 'unauthenticated', error: data.error, retryable: false })
+            player.emit({ status: 'unauthenticated', mode: 'live', error: data.error, retryable: false })
             return
           }
-          player.emit({ status: 'error', error: data.error || '取流失败', retryable: true })
+          player.emit({ status: 'error', mode: 'live', error: data.error || '取流失败', retryable: true })
           return
         }
 
         const stream = data.stream
         player.qn = qn
         player.codec = wantCodec
+        player.mode = 'live'
         player.stream = stream
 
         if (stream.notes && stream.notes.length) player.addNote(stream.notes.join(' / '))
@@ -608,7 +677,7 @@ window.__ModuleLoader__.load({
         // 下拉框要显示"实际拿到手的编码"，而不是用户点的那个。
         // HEVC 被探测否决或降级之后，这里会让 UI 跟着回到 AVC。
         player.emit({
-          status: 'loading', stream,
+          status: 'loading', mode: 'live', stream,
           effectiveCodec: wantCodec,
           hevcBlocked: player.hevcBlocked,
           // false 表示这台机器压根不支持，下拉框据此把选项显示成"本机不支持"
@@ -711,9 +780,11 @@ window.__ModuleLoader__.load({
         player.suppressEvents = false
         stopWatchdog()
         destroyHls()
+        if (player.video && player.video.src) { player.video.removeAttribute('src'); player.video.load() }
         player.roomId = ''
         player.stream = null
         player.room = null
+        player.mode = 'live'
         player.reset()
       }
 
@@ -1168,7 +1239,7 @@ window.__ModuleLoader__.load({
 
     // ─────────────── React 组件 ───────────────
     const INITIAL_UI = {
-      status: 'idle', stream: null, room: null, error: null, note: null,
+      status: 'idle', mode: 'live', stream: null, room: null, error: null, note: null,
       retryable: false, hevcBlocked: false, effectiveCodec: 0,
       // undefined = 还没探测过
       hevcSupported: undefined,
@@ -1356,8 +1427,12 @@ window.__ModuleLoader__.load({
           dm.stopLoop()
           return
         }
-        if (player.roomId) dm.connectDanmaku(player.roomId)
-      }, [visible, ui.status])
+        // M5：回放是点播，不滚直播弹幕（§6.5 M5 首版约定）。
+        // 取流未定（resolving/loading/reloading）时先不连，避免"先按直播连上、
+        // 结果 /play-url 返回 offline 转回放"留下一条没人收的 SSE。
+        const settled = ['playing', 'paused', 'buffering', 'error', 'offline'].includes(ui.status)
+        if (player.roomId && player.mode !== 'replay' && settled) dm.connectDanmaku(player.roomId)
+      }, [visible, ui.status, player.mode])
 
       async function onStart() {
         const roomId = roomInput.trim()
@@ -1368,8 +1443,10 @@ window.__ModuleLoader__.load({
         setInputError('')
         cell.roomInput = roomId
         danmaku.clear()
-        dm.connectDanmaku(roomId)
+        // M5：是否连直播弹幕由 play() 的结果决定（回放不连），这里先断开旧的。
+        dm.disconnectDanmaku()
         await channel.play(roomId, qn, codec)
+        if (player.mode !== 'replay' && visible) dm.connectDanmaku(roomId)
       }
 
       function onStop() {
@@ -1443,7 +1520,7 @@ window.__ModuleLoader__.load({
         // 弹幕一起重连：取流换了地址，旧 SSE 留着也是废的
         dm.disconnectDanmaku()
         void channel.play(roomId, qn, codec).then(() => {
-          if (player.roomId) dm.connectDanmaku(player.roomId)
+          if (player.roomId && player.mode !== 'replay') dm.connectDanmaku(player.roomId)
         })
       }
 
@@ -1551,7 +1628,9 @@ window.__ModuleLoader__.load({
 
           // ── 正常尺寸下的浮层：画质 / 弹幕开关 / 状态 chip / 底部信息条 / 发弹幕 ──
           !compact && danmakuToggle(ui, () => dm.setDanmakuEnabled(!ui.danmakuEnabled, player)),
-          !compact && qualityMenu({
+          // M5：回放是固定画质的点播流（fnval=0 的 durl），没有档位可切；
+          // 显示假画质菜单会让人点了没反应或触发无意义的重取流。
+          !compact && ui.mode !== 'replay' && qualityMenu({
             open: qnMenu, qn: shownQn, requested: qn,
             onToggle: () => setQnMenu((v) => !v),
             onPick: onQuality,
@@ -1590,14 +1669,24 @@ window.__ModuleLoader__.load({
             },
             onClick: (e) => e.stopPropagation(),
           },
+            // M5：回放没有直播看门狗；卡住时给一个点得到的手动刷新
+            ui.mode === 'replay' && h('button', {
+              style: {
+                position: 'absolute', right: 6, bottom: 4, zIndex: 3,
+                pointerEvents: 'auto', height: 22, padding: '0 6px', fontSize: 10,
+              },
+              onClick: (e) => { e.stopPropagation(); onRefresh() },
+            }, '刷新回放'),
             ui.room && ui.room.title && h('div', {
               style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 },
               title: ui.room.title,
             }, (ui.room.live ? '● ' : '○ ') + ui.room.title),
             h('div', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
               statusText +
-              (ui.stream ? ' · ' + ui.stream.qnLabel + '(' + ui.stream.qn + ') · ' + ui.stream.codec.toUpperCase() +
-                (ui.stream.media ? ' · ' + ui.stream.media.width + '×' + ui.stream.media.height : '') : '') +
+              (ui.stream && ui.stream.qnLabel
+                ? ' · ' + ui.stream.qnLabel + '(' + ui.stream.qn + ') · ' + String(ui.stream.codec || '').toUpperCase() +
+                  (ui.stream.media ? ' · ' + ui.stream.media.width + '×' + ui.stream.media.height : '')
+                : (ui.mode === 'replay' ? ' · 回放' : '')) +
               ' · 弹幕 ' + danmakuStatusText(ui.danmakuStatus) +
               (ui.watched ? ' · ' + ui.watched : '') +
               (ui.danmakuDetail ? ' · ' + ui.danmakuDetail : '')),
@@ -1832,6 +1921,50 @@ window.__ModuleLoader__.load({
      *
      * 登录态放容器级（所有格子共享一个 B 站账号），发弹幕在格内发、发到该路的房间。
      */
+    // ── M5：关注主播监测（纯函数，自检钉死）──
+    const FOLLOW_STATUS_TTL = 60 * 1000
+    const FOLLOW_LIST_TTL = 10 * 60 * 1000
+
+    /** 三态分组：live(1) / rotation(2) → 在播两组；0 → 未播。返回新数组，不改入参。 */
+    function groupFollowings(entries, statuses) {
+      const live = []
+      const rotation = []
+      const offline = []
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        const mid = String(entry.mid || '')
+        const liveStatus = statuses && statuses[mid] ? Number(statuses[mid].live_status) || 0 : 0
+        const item = {
+          ...entry,
+          live_status: liveStatus,
+          roomId: statuses && statuses[mid] ? String(statuses[mid].roomId || '') : '',
+          title: statuses && statuses[mid] ? String(statuses[mid].title || '') : '',
+        }
+        if (liveStatus === 1) live.push(item)
+        else if (liveStatus === 2) rotation.push(item)
+        else offline.push(item)
+      }
+      return { live, rotation, offline }
+    }
+
+    /** 找某一主播是否已经在某格（重复主播只高亮，不重复开）。 */
+    function findCellByRoom(list, roomId, mid) {
+      const id = String(roomId || '')
+      const anchor = String(mid || '')
+      if (!id && !anchor) return null
+      return (Array.isArray(list) ? list : []).find((c) => {
+        // mid 是主播的稳定身份；roomId 可能是短号/长号的不同形态，只作辅助
+        if (anchor && String(c.mid || '') === anchor) return true
+        if (!id || id === '0') return false
+        return String(c.roomInput) === id ||
+          String(c.channel && c.channel.player && c.channel.player.roomId) === id
+      }) || null
+    }
+
+    /** 还能不能再开一格（MAX_CELLS 上限，M4 的 9 格硬约束）。 */
+    function canOpenMore(list) {
+      return (Array.isArray(list) ? list : []).length < MAX_CELLS
+    }
+
     function PlayerBody(props) {
       const tabInfo = useTabInfoSafe(props)
       const navigation = tabInfo && tabInfo.tab && tabInfo.tab.navigation
@@ -1853,6 +1986,17 @@ window.__ModuleLoader__.load({
       const [loginDialog, setLoginDialog] = React.useState(null)
       const pollTimer = React.useRef(null)
 
+      // ── M5：关注列表下拉栏 ──
+      const [followingOpen, setFollowingOpen] = React.useState(false)
+      const [following, setFollowing] = React.useState({ entries: [], total: 0, truncated: false })
+      const [statuses, setStatuses] = React.useState({})
+      const [followingLoading, setFollowingLoading] = React.useState(false)
+      const [followingError, setFollowingError] = React.useState('')
+      const followTimer = React.useRef(null)
+      const followListAt = React.useRef(0)
+      const followStatusAt = React.useRef(0)
+      const statusesRef = React.useRef({})
+
       /** 挂载时查一次登录态（只读，失败就当未登录，不打扰用户）。 */
       React.useEffect(() => {
         let alive = true
@@ -1861,6 +2005,18 @@ window.__ModuleLoader__.load({
         }).catch(() => {})
         return () => { alive = false }
       }, [])
+
+      // M5：tab 不可见 → 下拉栏轮询停止（与弹幕同一纪律，§6.3 第 7 条）；
+      // 重新可见且下拉栏仍开着 → 恢复轮询，不能让红点永远停住。
+      React.useEffect(() => {
+        if (!visible) {
+          stopFollowPoll()
+        } else if (followingOpen) {
+          stopFollowPoll()
+          followTimer.current = setInterval(() => { void loadStatuses(true) }, FOLLOW_STATUS_TTL)
+        }
+        return () => stopFollowPoll()
+      }, [visible, followingOpen])
 
       // 首次带房间号打开（openTab 的 params）→ 填进第一格
       React.useEffect(() => {
@@ -1949,6 +2105,13 @@ window.__ModuleLoader__.load({
 
       async function onLogout() {
         stopPoll()
+        stopFollowPoll()
+        setFollowingOpen(false)
+        followListAt.current = 0
+        followStatusAt.current = 0
+        setFollowing({ entries: [], total: 0, truncated: false })
+        statusesRef.current = {}
+        setStatuses({})
         await apiGet('/auth/logout').catch(() => {})
         setLogin({ isLogin: false, uname: '', mid: '' })
         for (const c of cellsRef.current.list) {
@@ -1957,7 +2120,113 @@ window.__ModuleLoader__.load({
         }
       }
 
-      React.useEffect(() => () => stopPoll(), [])
+      React.useEffect(() => () => { stopPoll(); stopFollowPoll() }, [])
+
+      // ── M5：关注列表 / 状态轮询 ──
+      function stopFollowPoll() {
+        if (followTimer.current !== null) {
+          clearInterval(followTimer.current)
+          followTimer.current = null
+        }
+      }
+
+      async function loadFollowing(force) {
+        const now = Date.now()
+        if (!force && followListAt.current && now - followListAt.current < FOLLOW_LIST_TTL) return
+        setFollowingLoading(true)
+        setFollowingError('')
+        try {
+          const r = await apiGet('/following', force ? { force: '1' } : {})
+          if (!r || !r.ok) {
+            setFollowingError(r && r.reason === 'unauthenticated-bili' ? '请先登录 B 站账号' : (r && r.error) || '获取关注列表失败')
+            return
+          }
+          followListAt.current = Date.now()
+          setFollowing({ entries: r.entries || [], total: r.total || 0, truncated: !!r.truncated })
+          // 首次拉到列表时若还没有任何状态（Host 侧也没有关注缓存），
+          // 用显式 mid 再刷一次，避免分组全落在"暂未直播"。
+          if (followingOpen && Object.keys(statusesRef.current).length === 0 && (r.entries || []).length) {
+            void apiGet('/following/status', { force: '1', mid: r.entries.map((e) => String(e.mid)) })
+              .then((s) => {
+                if (s && s.ok) {
+                  followStatusAt.current = Date.now()
+                  statusesRef.current = s.statuses || {}
+                  setStatuses(statusesRef.current)
+                }
+              })
+              .catch(() => {})
+          }
+        } catch (e) {
+          setFollowingError('获取关注列表失败：' + String((e && e.message) || e))
+        } finally {
+          setFollowingLoading(false)
+        }
+      }
+
+      async function loadStatuses(force) {
+        const now = Date.now()
+        if (!force && followStatusAt.current && now - followStatusAt.current < FOLLOW_STATUS_TTL) return
+        try {
+          // 把当前已知的 mid 显式带上：下拉栏刚打开、列表还在加载时，
+          // Host 侧的关注缓存可能还是空的，不能因此把状态当成"未登录"。
+          const mids = (following.entries || []).map((e) => String(e.mid)).filter(Boolean)
+          const params = force ? { force: '1' } : {}
+          if (mids.length) params.mid = mids
+          const r = await apiGet('/following/status', params)
+          if (r && r.ok) {
+            followStatusAt.current = Date.now()
+            statusesRef.current = r.statuses || {}
+            setStatuses(statusesRef.current)
+          }
+        } catch { /* 状态刷新失败不打扰用户，等下一轮 */ }
+      }
+
+      /** 点头像：打开下拉栏并立即强制刷新状态；再点一次关闭并停止轮询。 */
+      function toggleFollowing() {
+        if (followingOpen) {
+          setFollowingOpen(false)
+          stopFollowPoll()
+          return
+        }
+        setFollowingOpen(true)
+        setFollowingError('')
+        void loadFollowing(false)
+        void loadStatuses(true)
+        // 轮询由 [visible, followingOpen] 的 effect 统一启停（见上方），
+        // 避免"隐藏时清了定时器、恢复可见却再也不重启"的死角。
+      }
+
+      /** 点主播：复用 M4 宫格开播；已开过只高亮，满 9 格给提示。 */
+      function openFromFollowing(entry) {
+        const roomId = String(entry.roomId || '')
+        const existing = findCellByRoom(cellsRef.current.list, roomId, entry.mid)
+        if (existing) {
+          setActiveId(existing.id)
+          setFollowingOpen(false)
+          stopFollowPoll()
+          return
+        }
+        if (!canOpenMore(cellsRef.current.list)) {
+          setFollowingError('最多 9 路，请先关掉一格再开')
+          return
+        }
+        const s = cellsRef.current
+        const cell = { id: 'c' + s.next, channel: createChannel(), dm: createDanmaku(), roomInput: roomId, mid: String(entry.mid || '') }
+        s.next += 1
+        s.list = [...s.list, cell]
+        setCells(s.list)
+        setActiveId(cell.id)
+        setFollowingOpen(false)
+        stopFollowPoll()
+        if (s.list.length === 2 && cols === 1 && readLayoutPref() === 1) onLayout(2)
+        // 与 ChannelCell 的 onStart 保持一致：先清空上一场的弹幕再起播。
+        // 回放不连直播弹幕（play() 结束后按 mode 决定）。
+        cell.dm.disconnectDanmaku()
+        cell.dm.danmaku.clear()
+        void cell.channel.play(roomId, 10000, codec).then(() => {
+          if (cell.channel.player.mode !== 'replay' && visible) cell.dm.connectDanmaku(roomId)
+        })
+      }
 
       /** 发弹幕：格子调它，发到各自房间；失败不清空草稿（§5.8）。 */
       async function sendDanmaku(roomId, text) {
@@ -2025,14 +2294,95 @@ window.__ModuleLoader__.load({
           login.isLogin
             ? h('button', {
                 style: { ...S.btn, height: 26, padding: '0 8px' },
-                onClick: onLogout,
-                title: '已登录：' + login.uname + '，点击退出',
-              }, login.uname ? login.uname.slice(0, 6) : '已登录')
+                onClick: toggleFollowing,
+                title: '我的关注：' + login.uname + '（点开看谁在播；退出请点下拉栏底部）',
+              }, (login.uname ? login.uname.slice(0, 6) : '已登录') + ' ▾')
             : h('button', {
                 style: { ...S.btnPrimary, height: 26, padding: '0 8px' },
                 onClick: onLogin,
                 title: '扫码登录后可看原画、发弹幕',
               }, '登录'),
+        ),
+
+        // ── M5：关注主播下拉栏 ──
+        login.isLogin && followingOpen && h('div', {
+          style: {
+            position: 'absolute', top: 32, right: 6, zIndex: 12,
+            width: 300, maxHeight: '70%', overflowY: 'auto',
+            padding: 10, borderRadius: 8,
+            background: 'var(--dsw-alias-bg-layer-2)',
+            border: '1px solid var(--dsw-alias-border-l2)',
+            color: 'var(--dsw-alias-label-primary)',
+            boxShadow: '0 6px 24px rgba(0,0,0,.35)',
+          },
+          onClick: (e) => { if (e && e.stopPropagation) e.stopPropagation() },
+        },
+          h('div', {
+            style: {
+              position: 'sticky', top: -10, zIndex: 1, background: 'var(--dsw-alias-bg-layer-2)',
+              marginBottom: 8, paddingBottom: 6, borderBottom: '1px solid var(--dsw-alias-border-l1)',
+              display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+              ...S.title,
+            },
+          },
+            h('span', null, '我的关注'),
+            h('span', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+              h('span', { style: S.meta }, following.total ? '共 ' + following.total + ' 位' : ''),
+              // 退出必须在滚不到底的关注列表里也点得到（P1：别藏进滚动区）
+              h('button', {
+                style: { ...S.btn, height: 22, padding: '0 6px', fontSize: 11 },
+                onClick: () => { setFollowingOpen(false); stopFollowPoll(); onLogout() },
+              }, '退出'),
+            ),
+          ),
+          followingError && h('div', { style: { ...S.err, marginBottom: 8 } }, followingError),
+          followingLoading && !following.entries.length
+            ? h('div', { style: S.meta }, '加载中…')
+            : (() => {
+                const groups = groupFollowings(following.entries, statuses)
+                const section = (label, list, dotColor) => list.length === 0 ? null : h('div', { key: label, style: { marginBottom: 8 } },
+                  h('div', { style: { ...S.meta, marginBottom: 4 } }, label + '（' + list.length + '）'),
+                  list.map((entry) => {
+                    const status = statuses[String(entry.mid)]
+                    return h('div', {
+                      key: String(entry.mid),
+                      onClick: () => openFromFollowing(entry),
+                      style: {
+                        display: 'flex', alignItems: 'center', gap: 8, padding: '5px 6px',
+                        borderRadius: 6, cursor: 'pointer',
+                        background: 'var(--dsw-alias-bg-layer-1)',
+                        marginBottom: 4,
+                      },
+                      title: status && status.title ? status.title : entry.uname,
+                    },
+                      h('span', {
+                        style: {
+                          width: 8, height: 8, borderRadius: '50%', flex: '0 0 auto',
+                          background: dotColor,
+                        },
+                      }),
+                      h('span', {
+                        style: { flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                      }, entry.uname),
+                      h('span', { style: { ...S.meta, maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                        status && status.title ? status.title : ''),
+                    )
+                  }),
+                )
+                const any = groups.live.length + groups.rotation.length + groups.offline.length
+                if (!any) return h('div', { style: S.meta }, following.truncated ? '关注较多，仅显示前 500 位' : '还没有关注的主播')
+                return [
+                  section('正在直播', groups.live, 'var(--dsw-alias-state-error-primary)'),
+                  section('轮播中', groups.rotation, 'var(--dsw-alias-state-warn-primary)'),
+                  section('暂未直播', groups.offline, 'var(--dsw-alias-state-idle-primary)'),
+                ]
+              })(),
+          h('div', { style: { borderTop: '1px solid var(--dsw-alias-border-l1)', marginTop: 8, paddingTop: 8, display: 'flex', justifyContent: 'center' } },
+            h('button', {
+              style: { ...S.btn, height: 24 },
+              onClick: () => { void loadFollowing(true); void loadStatuses(true) },
+            }, '刷新'),
+          ),
         ),
 
         // ── 宫格 ──
@@ -2332,6 +2682,8 @@ window.__ModuleLoader__.load({
         laneAvailable, danmakuColor, tickerEntry, DANMAKU, readEnabledPref, writeEnabledPref,
         createDanmaku, createChannel, navigationRoomId, hasOpenTab,
         gridMetrics, MAX_CELLS, LAYOUT_CHOICES, readLayoutPref, writeLayoutPref,
+        // M5：关注列表分组 / 去重 / 满 9 格判定，纯函数，自检钉死
+        groupFollowings, findCellByRoom, canOpenMore, FOLLOW_STATUS_TTL, FOLLOW_LIST_TTL,
       },
       apply(ctx) {
         // ── 1. 注册 tab 类型 ──

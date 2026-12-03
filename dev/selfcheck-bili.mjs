@@ -5,6 +5,8 @@
  *   node dev/selfcheck-bili.mjs --network  额外跑真实取流（需要能访问 B 站）
  */
 
+import { readFileSync } from 'node:fs'
+
 import {
   QN_LABEL,
   channelHeaders,
@@ -17,6 +19,11 @@ import {
   qrStatus,
   buildDanmakuSendParams,
   LOGIN_COOKIE_NAMES,
+  liveStatusMode,
+  chunkMids,
+  normalizeLiveStatus,
+  signedApiUrl,
+  pickReplayArchive,
 } from '../bili.js'
 
 let failed = 0
@@ -138,6 +145,41 @@ console.log('M3：扫码登录 / cookie / 发弹幕纯函数')
   check('发弹幕 rnd 可注入（秒级时间戳）', params.rnd === '123456')
   check('发弹幕 mode=1 / dm_type=0', params.mode === '1' && params.dm_type === '0')
   check('弹幕文本原样传入', params.msg === '你好')
+}
+
+console.log('M5：关注 / 状态 / 回放纯函数（§6.5 实测结论钉死）')
+{
+  check('live_status=1 → live', liveStatusMode(1) === 'live')
+  check('live_status=2 → rotation', liveStatusMode(2) === 'rotation')
+  check('live_status=0 → offline', liveStatusMode(0) === 'offline')
+  check('live_status 缺值 → offline', liveStatusMode(undefined) === 'offline')
+
+  const batches = chunkMids(['1', '2', '2', 'bad', '', '3'], 2)
+  check('批量 mid 去重 + 丢非法值', JSON.stringify(batches) === JSON.stringify([['1', '2'], ['3']]), JSON.stringify(batches))
+  check('批量 mid 每批上限 100', chunkMids(Array.from({ length: 250 }, (_, i) => String(i))).map((b) => b.length).join(',') === '100,100,50')
+
+  const row = normalizeLiveStatus({ uid: 672328094, live_status: 2, room_id: 22637261, title: '测试', uname: '主播', face: 'f', cover_from_user: 'c', online: 42 })
+  check('状态归一化：三态映射', row.mode === 'rotation' && row.live_status === 2)
+  check('状态归一化：字段保留', row.roomId === '22637261' && row.title === '测试' && row.face === 'f' && row.online === 42)
+  check('状态归一化：空行丢弃', normalizeLiveStatus(null) === null)
+
+  const signed = signedApiUrl('https://api.test/x', { b: '2', a: '1' }, 'KEY', 123)
+  check('WBI 签名 URL 带 w_rid 与 wts', signed.includes('w_rid=') && signed.includes('wts=123') && signed.includes('a=1&b=2'))
+
+  const picked = pickReplayArchive([
+    { bvid: 'BV1', title: '普通视频' },
+    { bvid: 'BV2', title: '【直播回放】2026-12-01' },
+  ])
+  check('回放稿件优先选标题含「直播回放」', picked.bvid === 'BV2' && picked.kind === 'replay')
+  check('没有回放稿件时取最新的一条并标记 archive',
+    pickReplayArchive([{ bvid: 'BV3', title: '某视频' }]).kind === 'archive')
+  check('空列表返回 null', pickReplayArchive([]) === null)
+
+  // 实测坑：/x/relation/followings/wbi 是 404，必须用无 /wbi 的路径。
+  const biliSource = readFileSync(new URL('../bili.js', import.meta.url), 'utf8')
+  check('关注列表用无 /wbi 的路径',
+    biliSource.includes("'https://api.bilibili.com/x/relation/followings'") &&
+    !biliSource.includes('api.bilibili.com/x/relation/followings/wbi'))
 }
 
 if (process.argv.includes('--network')) {

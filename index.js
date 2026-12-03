@@ -31,6 +31,10 @@ import {
   sendLiveDanmaku,
   hasLoginCookies,
   cookieHeader,
+  liveStatusMode,
+  fetchFollowings,
+  fetchLiveStatuses,
+  resolveReplay,
 } from './bili.js'
 import { DanmakuHub } from './danmaku.js'
 
@@ -167,6 +171,17 @@ export async function apply(ctx) {
   // 插件启动时同步一次（重启后从 credentials 恢复登录态）
   void syncHubIdentity()
 
+  // ── M5：进程内缓存（关注列表 TTL 10min、状态 TTL 60s，force 跳过）──
+  const M5_CACHE = {
+    following: { at: 0, value: null },
+    statuses: Object.create(null),
+  }
+  const FOLLOWING_TTL = 10 * 60 * 1000
+  const STATUS_TTL = 60 * 1000
+  function cacheFresh(entry, ttl) {
+    return entry.value !== null && Date.now() - entry.at < ttl
+  }
+
   /**
    * 令牌：**不再自己生成**。
    *
@@ -187,7 +202,7 @@ export async function apply(ctx) {
 
         // ── 健康检查：不鉴权，便于排查（不返回任何凭据或流地址）──
         if (route === '/ping') {
-          return json({ ok: true, version: '0.4.8', at: Date.now(), origin: originOf(ctx) })
+          return json({ ok: true, version: '0.5.0', at: Date.now(), origin: originOf(ctx) })
         }
 
         /**
@@ -211,6 +226,114 @@ export async function apply(ctx) {
             error: '需要先通过 DSH 的页面登录，请从 DSH 主窗口打开本页面',
             reason: 'unauthenticated',
           }, rejection)
+        }
+
+        // ── M5：关注列表 ──
+        // 未登录 B 站账号（ctx.credentials 里没 SESSDATA）时不调 B 站，明确返回 reason。
+        if (route === '/following') {
+          const cred = await readBiliCred()
+          if (!cred || !hasLoginCookies(cred)) {
+            return json({ ok: false, reason: 'unauthenticated-bili', entries: [] })
+          }
+          const force = url.searchParams.get('force') === '1'
+          if (!force && cacheFresh(M5_CACHE.following, FOLLOWING_TTL)) {
+            return json({ ok: true, ...M5_CACHE.following.value, cached: true })
+          }
+          try {
+            const result = await fetchFollowings(cred.DedeUserID, cookieHeader(cred), {
+              pageSize: 50, maxPages: 10,
+            })
+            const value = {
+              entries: result.entries,
+              total: result.total,
+              truncated: result.truncated,
+              at: Date.now(),
+            }
+            M5_CACHE.following = { at: value.at, value }
+            return json({ ok: true, ...value })
+          } catch (e) {
+            const status = e.reason === 'unauthenticated-bili' ? 401 : 502
+            return json({ ok: false, reason: e.reason || 'error', error: String((e && e.message) || e) },
+              status)
+          }
+        }
+
+        // ── M5：批量开播状态（免 B 站 Cookie；force=1 跳过 60s 缓存）──
+        if (route === '/following/status') {
+          const cred = await readBiliCred()
+          const biliLoggedIn = Boolean(cred && hasLoginCookies(cred))
+          // 未登录 B 站账号时不调 B 站 —— 不能让一个只有 DSH 会话的人
+          // 用 ?mid= 把本插件当成任意 mid 的状态查询代理。
+          if (!biliLoggedIn) {
+            return json({ ok: false, reason: 'unauthenticated-bili', statuses: {} })
+          }
+          const mids = url.searchParams.getAll('mid')
+          let list = mids
+          if (list.length === 0) {
+            if (!cacheFresh(M5_CACHE.following, FOLLOWING_TTL)) {
+              try {
+                const result = await fetchFollowings(cred.DedeUserID, cookieHeader(cred), {
+                  pageSize: 50, maxPages: 10,
+                })
+                const at = Date.now()
+                M5_CACHE.following = {
+                  at, value: { entries: result.entries, total: result.total, truncated: result.truncated, at },
+                }
+              } catch { /* 拉不到关注就用旧缓存 */ }
+            }
+            list = (M5_CACHE.following.value && M5_CACHE.following.value.entries || []).map((e) => e.mid)
+          }
+          if (list.length === 0) {
+            // 已登录但一个关注都没有：不是鉴权问题，给一个空结果即可
+            return json({ ok: true, statuses: {}, at: Date.now(), empty: true })
+          }
+          // 缓存按 mid 集合签名隔离：不同人/不同关注集不能共用同一份 statuses。
+          const key = list.slice().sort().join(',')
+          const force = url.searchParams.get('force') === '1'
+          const cached = M5_CACHE.statuses[key]
+          if (!force && cached && cacheFresh(cached, STATUS_TTL)) {
+            return json({ ok: true, statuses: cached.value, at: cached.at, cached: true })
+          }
+          try {
+            // 按 100 个 mid 分批（bili.js chunkMids 内部去重、分批）
+            const statuses = await fetchLiveStatuses(list)
+            const at = Date.now()
+            M5_CACHE.statuses = { [key]: { at, value: statuses } }
+            return json({ ok: true, statuses, at })
+          } catch (e) {
+            return json({ ok: false, reason: 'error', error: String((e && e.message) || e) }, 502)
+          }
+        }
+
+        // ── M5：点播回放（live_status=0/2 的兜底；实测见 plan §6.5「实测结论」）──
+        if (route === '/replay') {
+          const roomId = (url.searchParams.get('roomId') || '').trim()
+          if (badRoom(roomId)) return json({ ok: false, error: '房间号必须是数字' }, 400)
+          const cred = await readBiliCred()
+          if (!cred || !hasLoginCookies(cred)) {
+            return json({ ok: false, reason: 'unauthenticated-bili' })
+          }
+          try {
+            const room = await fetchRoomInfo(roomId)
+            const replay = await resolveReplay(room.uid, cookieHeader(cred))
+            return json({
+              ok: true,
+              mode: 'replay',
+              bvid: replay.bvid,
+              cid: replay.cid,
+              title: replay.title,
+              archiveKind: replay.archiveKind,
+              stream: {
+                url: PREFIX + '/media?u=' + b64u(replay.url) + '&c=web',
+                format: 'mp4',
+                size: replay.size,
+              },
+            })
+          } catch (e) {
+            const reason = e.reason || 'error'
+            return json({ ok: false, reason, error: String((e && e.message) || e) },
+              reason === 'unauthenticated-bili' ? 401 : 502)
+          }
         }
 
         // ── M3：扫码登录 ──
@@ -375,6 +498,24 @@ export async function apply(ctx) {
           try {
             // M3：登录态下带 B 站 cookie，才有机会拿到 current_qn=10000 原画
             const cred = await readBiliCred()
+            // M5：live_status=0/2 实测没有 playurl（见 plan §6.5「实测结论」），
+            // 直接返回 offline 让客户端走 /replay 点播分支，不再假装取流失败。
+            const room = await fetchRoomInfo(roomId)
+            const live_status = Number(room.live_status) || 0
+            if (live_status !== 1) {
+              return json({
+                ok: false,
+                reason: 'offline',
+                mode: liveStatusMode(live_status),
+                live_status,
+                room: {
+                  roomId: String(room.room_id),
+                  uid: room.uid,
+                  title: room.title,
+                  live: false,
+                },
+              })
+            }
             resolved = await resolveStream(roomId, qn, codec, cred)
           } catch (e) {
             return json({ ok: false, error: String((e && e.message) || e), notes: e.notes || [] }, 502)
@@ -387,6 +528,7 @@ export async function apply(ctx) {
 
           return json({
             ok: true,
+            mode: 'live',
             stream: {
               // 播放器只认代理地址：请求头与 Range 都由 Host 负责
               url: stream.format === 'flv' ? wrap(stream.url) : wrap(stream.url),

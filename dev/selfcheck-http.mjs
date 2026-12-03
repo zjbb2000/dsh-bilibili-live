@@ -310,6 +310,122 @@ console.log('M3：登录凭据与发弹幕路由（不依赖真实网络）')
   check('退出登录后凭据被删', cleared === undefined)
 }
 
+console.log('M5：关注 / 状态 / 回放路由（上游 fetch 打桩，不依赖真实网络）')
+{
+  const realFetch = globalThis.fetch
+  const jsonRes = (body) => new Response(JSON.stringify(body), {
+    status: 200, headers: { 'content-type': 'application/json' },
+  })
+  let statusCalls = 0
+  let followingCalls = 0
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes('x/web-interface/nav')) {
+      return jsonRes({ code: -101, data: { wbi_img: {
+        img_url: 'https://i0.hdslb.com/bfs/wbi/' + 'a'.repeat(32) + '.png',
+        sub_url: 'https://i0.hdslb.com/bfs/wbi/' + 'b'.repeat(32) + '.png',
+      } } })
+    }
+    if (u.includes('x/relation/followings')) {
+      followingCalls += 1
+      return jsonRes({ code: 0, data: { list: { total: 2, list: [
+        { mid: 1001, uname: '主播A', face: 'f1', sign: 's1' },
+        { mid: 1002, uname: '主播B', face: 'f2', sign: 's2' },
+      ] } } })
+    }
+    if (u.includes('get_status_info_by_uids')) {
+      statusCalls += 1
+      if (statusCalls === 1) {
+        return jsonRes({ code: 0, data: {
+          1001: { uid: 1001, live_status: 1, room_id: 22637261, title: '在播', uname: '主播A', face: 'f1', online: 5 },
+          1002: { uid: 1002, live_status: 0, room_id: 1024, title: '下播', uname: '主播B', face: 'f2', online: 0 },
+        } })
+      }
+      return jsonRes({ code: 0, data: {
+        1001: { uid: 1001, live_status: 2, room_id: 22637261, title: '轮播', uname: '主播A', face: 'f1' },
+        1002: { uid: 1002, live_status: 0, room_id: 1024, title: '下播', uname: '主播B', face: 'f2' },
+      } })
+    }
+    if (u.includes('room/v1/Room/get_info')) {
+      return jsonRes({ code: 0, data: { room_id: 1024, uid: 2, title: '未开播房间', live_status: 0, short_id: 0 } })
+    }
+    if (u.includes('x/space/wbi/arc/search')) {
+      return jsonRes({ code: 0, data: { list: { vlist: [
+        { bvid: 'BV1', title: '【直播回放】测试场' },
+      ] } } })
+    }
+    if (u.includes('x/web-interface/view')) {
+      return jsonRes({ code: 0, data: { cid: 62131, bvid: 'BV1' } })
+    }
+    if (u.includes('x/player/playurl')) {
+      return jsonRes({ code: 0, data: { durl: [{ url: 'https://upos-sz-mirrorcoso1.bilivideo.com/x.mp4?sig=1', size: 123 }] } })
+    }
+    return jsonRes({ code: -404, message: 'unexpected stub url: ' + u })
+  }
+
+  try {
+    // 未登录 B 站账号（上一段 logout 已清凭据）→ 不调 B 站
+    const noLogin = await callJson('/bili-live-api/following')
+    check('未登录 B 站 → /following 返回 unauthenticated-bili',
+      noLogin.status === 200 && noLogin.body.reason === 'unauthenticated-bili', JSON.stringify(noLogin.body))
+    const noLoginStatus = await callJson('/bili-live-api/following/status')
+    check('未登录 B 站 → /following/status 返回 unauthenticated-bili',
+      noLoginStatus.body.reason === 'unauthenticated-bili', JSON.stringify(noLoginStatus.body))
+    const noLoginReplay = await callJson('/bili-live-api/replay?roomId=1024')
+    check('未登录 B 站 → /replay 返回 unauthenticated-bili',
+      noLoginReplay.body.reason === 'unauthenticated-bili', JSON.stringify(noLoginReplay.body))
+    check('未登录时不调 B 站接口', followingCalls === 0 && statusCalls === 0)
+
+    // DSH 会话鉴权：新路由同样要 cookie（不带 DSH cookie → 401）
+    const denied = await callJson('/bili-live-api/following', {})
+    check('/following 过 DSH 会话鉴权', denied.status === 401)
+    const deniedStatus = await callJson('/bili-live-api/following/status?mid=1001', {})
+    check('/following/status 过 DSH 会话鉴权', deniedStatus.status === 401)
+    const deniedReplay = await callJson('/bili-live-api/replay?roomId=1024', {})
+    check('/replay 过 DSH 会话鉴权', deniedReplay.status === 401)
+
+    // 写入 B 站凭据
+    await fakeCredentials.modifyRecord('bili-live/session', async () => ({
+      kind: 'grant',
+      payload: { SESSDATA: 's', bili_jct: 'j', DedeUserID: '1000', buvid3: 'b' },
+    }))
+
+    const list = await callJson('/bili-live-api/following')
+    check('/following 返回关注条目',
+      list.status === 200 && list.body.ok && list.body.entries.length === 2, JSON.stringify(list.body))
+    check('/following 条目字段完整',
+      list.body.entries[0].mid === '1001' && list.body.entries[0].uname === '主播A')
+    const listCached = await callJson('/bili-live-api/following')
+    check('/following 10min 内命中缓存（不再调 B 站）',
+      listCached.body.cached === true && followingCalls === 1, 'followingCalls=' + followingCalls)
+    const listForced = await callJson('/bili-live-api/following?force=1')
+    check('/following force=1 跳过缓存',
+      listForced.body.ok === true && followingCalls === 2, 'followingCalls=' + followingCalls)
+
+    const st1 = await callJson('/bili-live-api/following/status?mid=1001&mid=1002')
+    check('/following/status 三态映射（1=在播 0=未播）',
+      st1.body.statuses['1001'].mode === 'live' && st1.body.statuses['1002'].mode === 'offline',
+      JSON.stringify(st1.body.statuses))
+    const stCached = await callJson('/bili-live-api/following/status?mid=1001&mid=1002')
+    check('/following/status 60s 内命中缓存', stCached.body.cached === true && statusCalls === 1, 'statusCalls=' + statusCalls)
+    const stForced = await callJson('/bili-live-api/following/status?mid=1001&mid=1002&force=1')
+    check('/following/status force=1 拿到最新（2=轮播）',
+      stForced.body.statuses['1001'].mode === 'rotation' && statusCalls === 2, 'statusCalls=' + statusCalls)
+
+    const offline = await callJson('/bili-live-api/play-url?roomId=1024')
+    check('live_status=0 → /play-url 返回 reason=offline（实测无 playurl）',
+      offline.body.reason === 'offline' && offline.body.mode === 'offline', JSON.stringify(offline.body))
+    const replay = await callJson('/bili-live-api/replay?roomId=1024')
+    check('/replay 返回点播流（bvid/cid/durl 代理地址）',
+      replay.status === 200 && replay.body.ok && replay.body.mode === 'replay' &&
+      replay.body.bvid === 'BV1' && replay.body.stream.format === 'mp4' &&
+      replay.body.stream.url.startsWith('/bili-live-api/media?u='), JSON.stringify(replay.body))
+  } finally {
+    globalThis.fetch = realFetch
+    await fakeCredentials.deleteRecord('bili-live/session')
+  }
+}
+
 for (const dispose of disposers) {
   try { dispose() } catch { /* 忽略清理异常 */ }
 }
