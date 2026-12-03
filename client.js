@@ -2008,6 +2008,13 @@ window.__ModuleLoader__.load({
     const HEADER_POLL_MS = 60 * 1000
     const MAX_HEADER_AVATARS = 5
     const OPEN_ROOM_EVENT = 'dsh-bili-live:open-room'
+    /** 登录/退出后通知顶部栏立即刷新，别让用户等下一个 60s。 */
+    const AUTH_EVENT = 'dsh-bili-live:auth-changed'
+    function requestAuthRefresh() {
+      try {
+        window.dispatchEvent(new CustomEvent(AUTH_EVENT))
+      } catch { /* 无 window 事件环境（自检）忽略 */ }
+    }
 
     /** 点主播后要"在面板里开一路"的请求；队列让多次点击不互相覆盖。 */
     let pendingRooms = []
@@ -2098,11 +2105,14 @@ window.__ModuleLoader__.load({
           const onVisibility = () => {
             if (typeof document !== 'undefined' && document.visibilityState === 'visible') void refresh(true)
           }
+          const onAuth = () => { void refresh(true) }
           if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+          window.addEventListener(AUTH_EVENT, onAuth)
           return () => {
             alive = false
             if (timer !== null) clearInterval(timer)
             if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+            window.removeEventListener(AUTH_EVENT, onAuth)
           }
         }, [])
 
@@ -2279,6 +2289,8 @@ window.__ModuleLoader__.load({
               stopPoll()
               setLogin({ isLogin: !!p.isLogin, uname: p.uname || '', mid: p.mid || '' })
               setLoginDialog(null)
+              // M5.1：顶部栏头像立即刷新，不等下一个 60s
+              requestAuthRefresh()
               // 登录态变了 → 所有在播的格子重连弹幕 + 重新取流（原画）
               for (const c of cellsRef.current.list) {
                 c.dm.disconnectDanmaku()
@@ -2307,6 +2319,8 @@ window.__ModuleLoader__.load({
         setStatuses({})
         await apiGet('/auth/logout').catch(() => {})
         setLogin({ isLogin: false, uname: '', mid: '' })
+        // M5.1：顶部栏头像立即撤掉
+        requestAuthRefresh()
         for (const c of cellsRef.current.list) {
           c.dm.disconnectDanmaku()
           if (c.channel.player.roomId) void c.channel.play(c.channel.player.roomId, 10000, c.channel.player.codec)

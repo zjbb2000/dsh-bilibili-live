@@ -454,6 +454,9 @@ console.log('M5.1：顶部栏入口 / 在播头像（纯函数 + 静态契约）
     /addEventListener\(OPEN_ROOM_EVENT/.test(source) && /openFromHeaderRef\.current/.test(source))
   check('页面隐藏时顶部栏轮询停（visibilitychange）',
     /visibilitychange/.test(source) && /visibilityState === 'hidden'/.test(source))
+  check('登录/退出立即刷新顶部栏（不等 60s）',
+    /AUTH_EVENT/.test(source) && /requestAuthRefresh\(\)/.test(source) &&
+    /addEventListener\(AUTH_EVENT/.test(source))
 }
 
 console.log('弹幕层：关掉的语义必须是「彻底关掉」')
@@ -598,7 +601,7 @@ console.log('M3：登录 UI / 弹幕输入栏 / 布局（静态契约）')
   check('登录成功后所有在播格子重连弹幕 + 重新取流',
     /登录态变了 → 所有在播的格子[\s\S]{0,200}for \(const c of cellsRef\.current\.list\)[\s\S]{0,120}c\.dm\.disconnectDanmaku\(\)[\s\S]{0,120}c\.channel\.play\(/.test(source))
   check('退出登录同样对所有格子重连',
-    /async function onLogout[\s\S]{0,400}for \(const c of cellsRef\.current\.list\)[\s\S]{0,120}c\.dm\.disconnectDanmaku\(\)/.test(source))
+    /async function onLogout[\s\S]{0,900}for \(const c of cellsRef\.current\.list\)[\s\S]{0,120}c\.dm\.disconnectDanmaku\(\)/.test(source))
   // 发弹幕
   check('有弹幕输入栏', /aria-label': '弹幕内容'/.test(source))
   check('发弹幕走 GET /danmaku/send（宿主路由拒绝 POST 405）',
