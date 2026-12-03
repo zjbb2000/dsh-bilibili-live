@@ -140,6 +140,33 @@ window.__ModuleLoader__.load({
         color: 'var(--dsw-alias-label-primary)',
         font: 'inherit',
       },
+      // ── M5.1：顶部栏入口（会话标题栏右侧 utilities）──
+      headerEntry: { display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 },
+      headerEntryBtn: {
+        height: 24, boxSizing: 'border-box',
+        padding: '0 8px', borderRadius: 6, cursor: 'pointer',
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        color: 'var(--dsw-alias-label-secondary)',
+        font: '11px/1 system-ui, -apple-system, sans-serif',
+        whiteSpace: 'nowrap',
+      },
+      headerAvatar: {
+        position: 'relative', width: 24, height: 24, padding: 0,
+        border: 'none', borderRadius: '50%', cursor: 'pointer',
+        background: 'transparent', display: 'block', flexShrink: 0,
+      },
+      headerDot: {
+        position: 'absolute', right: -1, bottom: -1, width: 8, height: 8,
+        borderRadius: '50%', display: 'block',
+        background: 'var(--dsw-alias-state-error-primary)',
+        border: '1px solid var(--dsw-alias-bg-layer-1)',
+        boxSizing: 'border-box', pointerEvents: 'none',
+      },
+      headerMore: {
+        fontSize: 10, color: 'var(--dsw-alias-label-secondary)',
+        whiteSpace: 'nowrap', flexShrink: 0,
+      },
       // 高度跟随可用空间，最低 120px；root 可滚动，所以浮窗拉小时不会把状态裁没
       stage: {
         position: 'relative', flex: '1 1 auto', minHeight: 120, width: '100%',
@@ -1965,6 +1992,172 @@ window.__ModuleLoader__.load({
       return (Array.isArray(list) ? list : []).length < MAX_CELLS
     }
 
+    // ─────────────── 顶部栏入口：看直播 + 在播头像（M5.1）───────────────
+    //
+    // 用户要的是「对话主页面顶部有插件入口 + 检测到的开播主播头像」。
+    // 宿主 `conversation.session.header.utilities` 是会话标题栏右侧的
+    // list slot（schedule-catalog 就注册在这里），红框位置正好是它。
+    //
+    // 三条纪律：
+    //   1. list slot 注册用 `id`，不是 `key`（M4 教训第 1 条）；
+    //   2. 头像点击要能跨组件开播 —— 用一个模块级事件 + 待处理队列，
+    //      由 PlayerBody 消费，复用 M5 已有的 openFromFollowing（满 9 格/去重都走同一入口）；
+    //   3. 轮询只在页面可见时跑，隐藏立即停（§6.3 第 7 条）。
+    const HEADER_SLOT = 'conversation.session.header.utilities'
+    const HEADER_ENTRY_ID = 'dsh-bili-live.live-now'
+    const HEADER_POLL_MS = 60 * 1000
+    const MAX_HEADER_AVATARS = 5
+    const OPEN_ROOM_EVENT = 'dsh-bili-live:open-room'
+
+    /** 点主播后要"在面板里开一路"的请求；队列让多次点击不互相覆盖。 */
+    let pendingRooms = []
+    function requestOpenRoom(payload) {
+      const item = { ...payload, at: Date.now() }
+      pendingRooms = pendingRooms.concat(item).slice(-MAX_CELLS)
+      try {
+        window.dispatchEvent(new CustomEvent(OPEN_ROOM_EVENT, { detail: item }))
+      } catch (e) {
+        console.warn('[dsh-bili-live] 派发 open-room 失败：' + (e && e.message))
+      }
+    }
+    /** 取走 5 秒内尚未被消费的开播请求（tab 刚打开时事件会早于挂载）。 */
+    function takePendingRooms(now = Date.now()) {
+      const list = pendingRooms.filter((p) => p && now - p.at <= 5000)
+      pendingRooms = []
+      return list
+    }
+
+    /** 只看在播（live_status=1），按人气降序取前 N 个。 */
+    function pickLiveEntries(statuses, limit = MAX_HEADER_AVATARS) {
+      const rows = Object.values(statuses || {})
+        .filter((s) => Number(s && s.live_status) === 1)
+        .sort((a, b) => (Number(b.online) || 0) - (Number(a.online) || 0))
+      return { list: rows.slice(0, limit), total: rows.length }
+    }
+
+    /** 找当前会话里本插件的 tab 并聚焦；没有就打开一个。 */
+    function focusOrOpenLiveTab(right) {
+      if (!right) return
+      try {
+        const rows = right.openTabs && typeof right.openTabs.getSnapshot === 'function'
+          ? right.openTabs.getSnapshot() : []
+        const mounted = right.mounted && typeof right.mounted.getSnapshot === 'function'
+          ? right.mounted.getSnapshot() : undefined
+        const mine = rows.find((row) => row.kind === KIND &&
+          (mounted === undefined || row.sessionId === mounted))
+        if (mine && typeof right.focus === 'function') {
+          right.focus(mine.tabId)
+          return
+        }
+      } catch { /* 快照读不到就当没开过 */ }
+      try {
+        right.openTab(KIND)
+      } catch (e) {
+        console.warn('[dsh-bili-live] openTab 失败：' + (e && e.message))
+      }
+    }
+
+    /**
+     * 顶部栏入口组件。
+     *
+     * 未登录 / 没有在播主播时只显示「看直播」按钮（入口本身永远在，
+     * 这是 §1.4.1 的教训：入口不能因为没数据就消失）。
+     */
+    function makeLiveNowEntry(getRight) {
+      function LiveNowEntry() {
+        const [state, setState] = React.useState({
+          ready: false, isLogin: false, statuses: {}, note: '',
+        })
+
+        React.useEffect(() => {
+          let alive = true
+          let timer = null
+          async function refresh(force) {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+            try {
+              const auth = await apiGet('/auth/status')
+              if (!alive) return
+              if (!auth || !auth.ok || !auth.isLogin) {
+                setState({ ready: true, isLogin: false, statuses: {}, note: '' })
+                return
+              }
+              const r = await apiGet('/following/status', force ? { force: '1' } : {})
+              if (!alive) return
+              if (r && r.ok) {
+                setState({ ready: true, isLogin: true, statuses: r.statuses || {}, note: '' })
+              } else {
+                setState((prev) => ({
+                  ...prev, ready: true, isLogin: true,
+                  note: r && r.reason === 'unauthorized' ? '' : ((r && r.error) || ''),
+                }))
+              }
+            } catch { /* 顶部栏不打扰用户，等下一轮 */ }
+          }
+          void refresh(false)
+          timer = setInterval(() => { void refresh(true) }, HEADER_POLL_MS)
+          const onVisibility = () => {
+            if (typeof document !== 'undefined' && document.visibilityState === 'visible') void refresh(true)
+          }
+          if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+          return () => {
+            alive = false
+            if (timer !== null) clearInterval(timer)
+            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+          }
+        }, [])
+
+        const live = pickLiveEntries(state.statuses)
+        const openPanel = () => focusOrOpenLiveTab(getRight())
+
+        return h('div', { style: S.headerEntry },
+          h('button', {
+            style: S.headerEntryBtn,
+            onClick: openPanel,
+            title: '打开 B 站直播面板',
+          }, '看直播'),
+          live.list.map((entry) => {
+            const label = entry.uname + (entry.title ? ' · ' + entry.title : '')
+            return h('button', {
+              key: String(entry.mid),
+              style: S.headerAvatar,
+              title: label,
+              'aria-label': label,
+              onClick: () => {
+                focusOrOpenLiveTab(getRight())
+                requestOpenRoom({
+                  mid: String(entry.mid),
+                  roomId: String(entry.roomId || ''),
+                  uname: entry.uname || '',
+                })
+              },
+            },
+              entry.face
+                ? h('img', {
+                    src: entry.face, alt: '',
+                    style: { width: 20, height: 20, borderRadius: '50%', objectFit: 'cover', display: 'block' },
+                  })
+                : h('span', {
+                    style: {
+                      width: 20, height: 20, borderRadius: '50%', display: 'block',
+                      background: 'var(--dsw-alias-bg-layer-2)',
+                      color: 'var(--dsw-alias-label-secondary)',
+                      fontSize: 10, lineHeight: '20px', textAlign: 'center',
+                    },
+                  }, '播'),
+              h('span', { style: S.headerDot }),
+            )
+          }),
+          live.total > live.list.length
+            ? h('span', {
+                style: S.headerMore,
+                title: '还有 ' + (live.total - live.list.length) + ' 位在播',
+              }, '+' + (live.total - live.list.length))
+            : null,
+        )
+      }
+      return LiveNowEntry
+    }
+
     function PlayerBody(props) {
       const tabInfo = useTabInfoSafe(props)
       const navigation = tabInfo && tabInfo.tab && tabInfo.tab.navigation
@@ -2227,6 +2420,28 @@ window.__ModuleLoader__.load({
           if (cell.channel.player.mode !== 'replay' && visible) cell.dm.connectDanmaku(roomId)
         })
       }
+
+      // ── M5.1：顶部栏头像点击 → 复用同一个开播入口 ──
+      // 头部组件与 PlayerBody 不在同一棵子树，用模块级事件 + 队列传递；
+      // tab 是点开后才 mount 的，事件可能早于挂载，所以挂载时也要消费一次队列。
+      const openFromHeaderRef = React.useRef(null)
+      openFromHeaderRef.current = openFromFollowing
+      React.useEffect(() => {
+        const handle = (payload) => {
+          if (!payload || !payload.roomId) return
+          openFromHeaderRef.current({
+            mid: String(payload.mid || ''),
+            roomId: String(payload.roomId || ''),
+            uname: String(payload.uname || ''),
+          })
+        }
+        const onEvent = () => {
+          for (const item of takePendingRooms()) handle(item)
+        }
+        window.addEventListener(OPEN_ROOM_EVENT, onEvent)
+        for (const item of takePendingRooms()) handle(item)
+        return () => window.removeEventListener(OPEN_ROOM_EVENT, onEvent)
+      }, [])
 
       /** 发弹幕：格子调它，发到各自房间；失败不清空草稿（§5.8）。 */
       async function sendDanmaku(roomId, text) {
@@ -2684,6 +2899,9 @@ window.__ModuleLoader__.load({
         gridMetrics, MAX_CELLS, LAYOUT_CHOICES, readLayoutPref, writeLayoutPref,
         // M5：关注列表分组 / 去重 / 满 9 格判定，纯函数，自检钉死
         groupFollowings, findCellByRoom, canOpenMore, FOLLOW_STATUS_TTL, FOLLOW_LIST_TTL,
+        // M5.1：顶部栏在播头像
+        pickLiveEntries, MAX_HEADER_AVATARS, HEADER_POLL_MS, HEADER_SLOT, HEADER_ENTRY_ID,
+        takePendingRooms, requestOpenRoom,
       },
       apply(ctx) {
         // ── 1. 注册 tab 类型 ──
@@ -2720,6 +2938,14 @@ window.__ModuleLoader__.load({
 
         ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab.title', () =>
           ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: TAB_ID }, TitleChip)))
+
+        // ── 2b. 顶部栏入口：看直播 + 在播主播头像（M5.1）──
+        // 宿主 `conversation.session.header.utilities` 是 list slot（会话标题栏右侧），
+        // 注册字段是 `id` 不是 `key`（M4 教训第 1 条：写错不报错，但永远不出现）。
+        ctx.effect(() => ctx.slots.inject(HEADER_SLOT, () =>
+          ctx.slots.register(
+            { name: HEADER_SLOT, id: HEADER_ENTRY_ID, order: 10 },
+            makeLiveNowEntry(() => ctx.get('sidebarRight')))))
 
         // ── 3. 记住"用户主动关掉了"，避免之后每次加载又抢回来 ──
         ctx.effect(() => {

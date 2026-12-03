@@ -153,8 +153,15 @@ check('title 的 key 等于 definition.id', titleReg && titleReg.key === def.id,
 const overlayReg = log.slotRegistrations.find((r) => r.name === 'shell.overlay')
 check('M4 返工：不再往 shell.overlay 注册浮动按钮', overlayReg === undefined,
   JSON.stringify(overlayReg && { id: overlayReg.id }))
-check('M4 返工：只注册了 body + title 两个 slot（没有多余的入口）', log.slotRegistrations.length === 2,
-  String(log.slotRegistrations.length))
+// M5.1 新增顶部栏入口后，slot 注册应为 body + title + header.utilities 三处；
+// 数量钉死，防止以后又悄悄多出第四个入口。
+const headerReg = log.slotRegistrations.find((r) => r.name === 'conversation.session.header.utilities')
+check('M5.1：注册了顶部栏入口（conversation.session.header.utilities）', headerReg !== undefined)
+check('M5.1：顶部栏入口是 list slot，注册用 id 不是 key',
+  headerReg && typeof headerReg.id === 'string' && headerReg.id === 'dsh-bili-live.live-now' &&
+  headerReg.key === undefined, JSON.stringify(headerReg))
+check('M4 返工 + M5.1：slot 注册恰好 body/title/顶部栏三处',
+  log.slotRegistrations.length === 3, String(log.slotRegistrations.length))
 
 // ★「面板一片空白」回归点：body 必须挂在本地 ErrorBoundary 后面，
 // 否则任何渲染错误冒泡到宿主 SlotErrorBoundary 都会被 abdicate 成空白 deadCell。
@@ -397,6 +404,56 @@ console.log('M5：关注列表分组 / 去重 / 满 9 格（纯函数）')
   check('8 格还能开', canOpenMore(new Array(8).fill({})) === true)
   check('9 格不能再开', canOpenMore(new Array(9).fill({})) === false)
   check('状态轮询 60s / 列表缓存 10min', FOLLOW_STATUS_TTL === 60000 && FOLLOW_LIST_TTL === 600000)
+}
+
+console.log('M5.1：顶部栏入口 / 在播头像（纯函数 + 静态契约）')
+{
+  const {
+    pickLiveEntries, MAX_HEADER_AVATARS, HEADER_POLL_MS, HEADER_SLOT, HEADER_ENTRY_ID,
+    takePendingRooms, requestOpenRoom,
+  } = mod.__test__
+  const source = readFileSync(CLIENT, 'utf8')
+
+  check('顶部栏 slot 是会话标题栏右侧 utilities',
+    HEADER_SLOT === 'conversation.session.header.utilities', HEADER_SLOT)
+  check('入口 id 带包名前缀（避免和宿主 utilities 撞车）',
+    HEADER_ENTRY_ID === 'dsh-bili-live.live-now', HEADER_ENTRY_ID)
+  check('顶部栏 60s 轮询', HEADER_POLL_MS === 60000, String(HEADER_POLL_MS))
+
+  const statuses = {
+    1: { live_status: 1, online: 10, uname: 'A', face: 'a', roomId: '101' },
+    2: { live_status: 1, online: 500, uname: 'B', face: 'b', roomId: '102' },
+    3: { live_status: 1, online: 50, uname: 'C', face: 'c', roomId: '103' },
+    4: { live_status: 0, online: 0, uname: 'D', face: 'd', roomId: '104' },
+    5: { live_status: 2, online: 0, uname: 'E', face: 'e', roomId: '105' },
+  }
+  const picked = pickLiveEntries(statuses)
+  check('只取在播（live_status=1）', picked.total === 3 && picked.list.length === 3)
+  check('按人气降序', picked.list.map((e) => e.uname).join(',') === 'B,C,A')
+  check('最多显示 5 个头像', MAX_HEADER_AVATARS === 5)
+  const many = {}
+  for (let i = 0; i < 9; i += 1) many[i] = { live_status: 1, online: i, uname: 'u' + i, face: '', roomId: String(1000 + i) }
+  check('超过 5 位只取前 5、总数据实',
+    pickLiveEntries(many).list.length === 5 && pickLiveEntries(many).total === 9)
+  check('空状态不崩', pickLiveEntries(undefined).list.length === 0 && pickLiveEntries(undefined).total === 0)
+
+  // 头像点击 → 开播请求队列（模块级事件 + 挂载时消费，避免 tab 刚开时丢事件）
+  requestOpenRoom({ mid: '1', roomId: '101', uname: 'A' })
+  requestOpenRoom({ mid: '2', roomId: '102', uname: 'B' })
+  const queued = takePendingRooms()
+  check('点击头像入队两个开播请求', queued.length === 2 && queued[1].roomId === '102')
+  check('取走后队列清空（不会重复开格）', takePendingRooms().length === 0)
+
+  check('顶部栏渲染「看直播」入口', /'看直播'/.test(source))
+  check('顶部栏渲染在播头像 + 红点',
+    /entry\.face[\s\S]{0,120}borderRadius: '50%'/.test(source) && /S\.headerDot/.test(source))
+  check('入口未登录也常驻（不因没数据消失）', /liveStatus|看直播/.test(source) && /focusOrOpenLiveTab/.test(source))
+  check('头像点击会先聚焦/打开面板再派发开播',
+    /focusOrOpenLiveTab\(getRight\(\)\)[\s\S]{0,200}requestOpenRoom/.test(source))
+  check('PlayerBody 监听 open-room 并复用 openFromFollowing',
+    /addEventListener\(OPEN_ROOM_EVENT/.test(source) && /openFromHeaderRef\.current/.test(source))
+  check('页面隐藏时顶部栏轮询停（visibilitychange）',
+    /visibilitychange/.test(source) && /visibilityState === 'hidden'/.test(source))
 }
 
 console.log('弹幕层：关掉的语义必须是「彻底关掉」')
