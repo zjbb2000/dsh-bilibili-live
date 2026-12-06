@@ -363,47 +363,82 @@ console.log('M4 多路隔离：两个实例互不覆盖（第二路不覆盖第�
   check('没有 params 时为空串', navigationRoomId({}) === '' && navigationRoomId(undefined) === '')
 }
 
-console.log('M4 宫格几何（gridMetrics 纯函数，算错了布局就乱）')
+console.log('M9 布局：格数决定排布（用户 2026-12-06 指定）')
 {
-  const { gridMetrics, MAX_CELLS, LAYOUT_CHOICES, readLayoutPref, writeLayoutPref } = mod.__test__
+  const { gridMetrics, MAX_CELLS, autoCols } = mod.__test__
+  const source = readFileSync(CLIENT, 'utf8')
 
   check('最多 9 格', MAX_CELLS === 9, String(MAX_CELLS))
-  check('布局选项是 单路/2列/3列', LAYOUT_CHOICES.length === 3 && LAYOUT_CHOICES[0][0] === 1 && LAYOUT_CHOICES[2][0] === 3)
 
-  // 单格：全尺寸单路
-  const one = gridMetrics(1, 1)
-  check('1 格 → 单路全尺寸', one.single === true && one.cols === 1 && one.rows === 1)
-  check('1 格哪怕选 3 列也是单路', gridMetrics(1, 3).single === true)
+  // ── 用户指定的三条规则，逐条钉死 ──
+  check('2 路 → 上下两行（1 列 2 行）',
+    autoCols(2) === 1 && gridMetrics(2).cols === 1 && gridMetrics(2).rows === 2,
+    JSON.stringify(gridMetrics(2)))
+  for (const n of [3, 4, 5, 6]) {
+    check(n + ' 路 → 左右两列',
+      autoCols(n) === 2 && gridMetrics(n).cols === 2,
+      JSON.stringify(gridMetrics(n)))
+  }
+  for (const n of [7, 8, 9]) {
+    check(n + ' 路 → 三列',
+      autoCols(n) === 3 && gridMetrics(n).cols === 3,
+      JSON.stringify(gridMetrics(n)))
+  }
 
-  // 2 格 2 列：一行两格
-  const two = gridMetrics(2, 2)
-  check('2 格选 2 列 → 2×1', two.single === false && two.cols === 2 && two.rows === 1)
-  // 2 格选 3 列：只有 2 格，不该拉成 3 列留一个空位
-  check('2 格选 3 列 → 收成 2 列（不留空位）', gridMetrics(2, 3).cols === 2)
-  // 2 格选 1 列：竖排
-  check('2 格选 1 列 → 竖排 1×2', gridMetrics(2, 1).cols === 1 && gridMetrics(2, 1).rows === 2)
+  // ── 1 路仍然是全尺寸单路 ──
+  check('1 路 → 单路全尺寸', gridMetrics(1).single === true && gridMetrics(1).cols === 1)
 
-  // 3 格 2 列：2+1
-  const three = gridMetrics(3, 2)
-  check('3 格选 2 列 → 2×2（最后一行只有一格）', three.cols === 2 && three.rows === 2)
-  // 4 格 2 列：2×2 正好
-  check('4 格选 2 列 → 2×2', gridMetrics(4, 2).rows === 2)
-  // 9 格 3 列：3×3
-  const nine = gridMetrics(9, 3)
-  check('9 格选 3 列 → 3×3', nine.cols === 3 && nine.rows === 3)
-  // 9 格 1 列：1×9 竖排
-  check('9 格选 1 列 → 1×9', gridMetrics(9, 1).rows === 9)
-  // 非法输入兜底
-  check('0 格当成 1 格', gridMetrics(0, 2).single === true)
-  check('cols 越界夹到 1~3', gridMetrics(4, 7).cols === 3 && gridMetrics(4, 0).cols === 1)
+  // ── 行数向上取整，不留空行 ──
+  check('3 路三列不会发生（3 路是两列）', gridMetrics(3).cols === 2)
+  check('5 路两列 → 3 行', gridMetrics(5).rows === 3, JSON.stringify(gridMetrics(5)))
+  check('7 路三列 → 3 行', gridMetrics(7).rows === 3, JSON.stringify(gridMetrics(7)))
+  check('8 路三列 → 3 行', gridMetrics(8).rows === 3, JSON.stringify(gridMetrics(8)))
 
-  // 布局偏好
-  storage.clear()
-  check('布局偏好缺省 1（单路）', readLayoutPref() === 1)
-  writeLayoutPref(3)
-  check('写入 3 后读到 3', readLayoutPref() === 3)
-  storage.set('dsh-bili-live.grid-cols', '9')
-  check('脏值（9）兜底回 1', readLayoutPref() === 1)
+  // ── 边界与兜底 ──
+  check('0 格当成 1 格', gridMetrics(0).single === true)
+  check('越界 cols 夹到 1~3', gridMetrics(4, 7).cols === 3 && gridMetrics(4, 0).cols === 1)
+  check('不传 cols 时用 autoCols', gridMetrics(4).cols === autoCols(4))
+
+  // ── 选择器与偏好已删除：回退成手动就会破坏用户要的自动排布 ──
+  check('工具栏里没有布局选择器', !/LAYOUT_CHOICES/.test(source))
+  check('不再读写布局偏好键（只在注释里提到旧键）', !/getItem\('dsh-bili-live\.grid-cols'\)/.test(source))
+  check('cols 由格数派生，不是 state',
+    /const cols = autoCols\(cells\.length\)/.test(source))
+}
+
+console.log('M9 拖拽排序（moveItem 纯函数）')
+{
+  const { moveItem } = mod.__test__
+  const row = ['a', 'b', 'c', 'd']
+
+  check('往后挪：a 拖到 c 的位置', moveItem(row, 0, 2).join('') === 'bcad', moveItem(row, 0, 2).join(''))
+  check('往前挪：d 拖到最前', moveItem(row, 3, 0).join('') === 'dabc', moveItem(row, 3, 0).join(''))
+  check('原地不动返回等长且顺序不变', moveItem(row, 1, 1).join('') === 'abcd')
+  check('不改入参（拖拽中是"同一份引用"最容易踩的坑）',
+    row.join('') === 'abcd', row.join(''))
+
+  // 越界夹取：dragover 给的下标经常 ±1 越界
+  check('下标越界（拖到最末）夹到最后', moveItem(row, 0, 99).join('') === 'bcda', moveItem(row, 0, 99).join(''))
+  check('下标为负（拖到最前）夹到 0', moveItem(row, 2, -5).join('') === 'cabd', moveItem(row, 2, -5).join(''))
+
+  // 退化输入
+  check('空数组不炸', moveItem([], 0, 1).length === 0)
+  check('单元素不炸', moveItem(['only'], 0, 5).join('') === 'only')
+  check('非数组不炸', moveItem(null, 0, 1).length === 0)
+  check('两元素互换', moveItem(['x', 'y'], 0, 1).join('') === 'yx')
+
+  // ── 静态契约：重排不能重建播放器 ──
+  const source = readFileSync(CLIENT, 'utf8')
+  check('重排复用同一批 cell 对象（video/hls/弹幕不被重建）',
+    /s\.list = next[\s\S]{0,200}setCells\(next\)/.test(source))
+  check('key 仍是 cell.id（不是 index，否则重排会重挂组件）',
+    /key: cell\.id/.test(source))
+  check('只有多路时给拖拽把手（单路没什么可排）',
+    /draggable: cells\.length > 1/.test(source))
+  check('把手与落点分开：只有把手发起拖动，整格接受落点',
+    /draggable: true/.test(source) && /onDragOver: draggable/.test(source))
+  check('拖拽时格子半透明、落点高亮',
+    /opacity: dragging \? 0\.55 : 1/.test(source) && /dropTarget/.test(source))
 }
 
 console.log('M5：关注列表分组 / 去重 / 满 9 格（纯函数）')
@@ -470,26 +505,21 @@ console.log('M5.3：点主播优先复用空闲播放器 + 直接起播（纯函
   check('同一格再次点播会换 token（能重新起播）', cell.pendingPlay.token > t1 && cell.pendingPlay.roomId === '5440')
 }
 
-console.log('M6：Solo 偏好 / 出圈 / 录制（纯函数与静态契约）')
+console.log('M9：一键静音 / 出圈 / 录制（纯函数与静态契约）')
 {
   const {
-    readDirectorPref, writeDirectorPref, DIRECTOR_POLL_MS,
+    DIRECTOR_POLL_MS,
     pickRecorderMime, formatDuration, recordingFileName,
   } = mod.__test__
   const source = readFileSync(CLIENT, 'utf8')
 
-  // ── 偏好：缺省必须是"全部出声" ──
-  storage.clear()
-  check('Solo 缺省关（所有路都出声）', readDirectorPref() === false)
-  writeDirectorPref(true)
-  check('打开后写进 localStorage', storage.get('dsh-bili-live.director') === '1')
-  check('再读仍是开', readDirectorPref() === true)
-  writeDirectorPref(false)
-  check('关掉后写 0 且读回 false', storage.get('dsh-bili-live.director') === '0' && readDirectorPref() === false)
-  storage.set('dsh-bili-live.director', 'yes')
-  check('脏值不当成开（只认精确的 1）', readDirectorPref() === false)
-
   check('面板同步 5 秒一次', DIRECTOR_POLL_MS === 5000)
+
+  // ── 一键静音是运行态，不持久化 ──
+  check('一键静音不写 localStorage（重启后默认有声音，不会"莫名其妙没声"）',
+    !/setItem\('dsh-bili-live\.director'/.test(source))
+  check('一键静音是 state，不是全局单例',
+    /const \[muteAll, setMuteAll\] = React\.useState\(false\)/.test(source))
 
   // ── 纯手动：自动决策那一套必须已经删干净 ──
   check('没有自动换台（不再有 cut/keep/hold 决策）',
@@ -497,7 +527,15 @@ console.log('M6：Solo 偏好 / 出圈 / 录制（纯函数与静态契约）')
   check('没有迟滞/冷却/预热参数残留',
     !/SWITCH_RATIO|COOLDOWN_MS|WARMUP_COUNT|IDLE_PER_SECOND/.test(source))
   check('没有"接管窗口"这种隐藏状态', !/manualUntil/.test(source))
-  check('声音跟焦点走 = 手动 Solo', /function toggleSolo\(/.test(source) && /soloOn/.test(source))
+  // M9：Solo/全部出声 换成 一键静音
+  check('声音控制只剩一键静音（不再有 Solo）',
+    /function toggleMuteAll\(/.test(source) && !/\bsoloOn\b/.test(source))
+  check('一键静音按钮只在多路时出现',
+    /cells\.length > 1 && h\('button', \{[\s\S]{0,600}toggleMuteAll/.test(source))
+  check('静音走 muted，不动每一格的 volume',
+    /video\.muted = shouldMute/.test(source))
+  check('被静音时有一句话解释（否则用户以为全坏了）',
+    /所有路已静音，音量设置没动/.test(source))
 
   // ★ 这类"删了一半"最容易留下的活炸弹：代码里还引用着已经删掉的变量。
   //   静态检查抓得到，跑起来才发现的代价是一次白屏。
@@ -540,9 +578,10 @@ console.log('M6：Solo 偏好 / 出圈 / 录制（纯函数与静态契约）')
   check('Solo 只在多路时出现（单路没有"听谁"的问题）', /cells\.length > 1 && h\('button'/.test(source))
   check('面板不可见时不同步（与弹幕同一纪律）',
     /if \(!visible\) return \(\) => \{\}[\s\S]{0,400}visibilityState === 'hidden'/.test(source))
-  check('切换焦点时 Solo 跟着挪过去', /function activateCell\(id\)[\s\S]{0,600}soloOn/.test(source))
-  check('格子增删后重算 Solo（否则关掉一路会留下永久静音）',
-    /\}, \[cells\.length, soloOn\]\)/.test(source))
+  // 焦点只影响高亮与发弹幕框，不再联动声音
+  check('切焦点不再联动声音（一键静音是全局的）',
+    /function activateCell\(id\) \{\s*setActiveId\(id\)/.test(source) &&
+    !/activateCell[\s\S]{0,400}soloOn/.test(source))
 }
 
 console.log('M7：拖头像到对话页当背景（静态契约 + 注册行为）')
@@ -766,8 +805,9 @@ console.log('M4 多路（返工：tab 内宫格）：静态契约')
     /\+ 新开一路/.test(source) && /onClick: addCell/.test(source) && !/right\.openTab\(KIND\)[\s\S]{0,200}新开一路/.test(source))
   check('每格有「×」关掉自己', /'aria-label': '关掉这一路'/.test(source) && /onClose\(cell\.id\)/.test(source))
   check('至少留一格（全关等于关 tab，用 tab 的 ×）', /至少留一格/.test(source))
-  check('布局选择器：单路 / 2 列 / 3 列', /LAYOUT_CHOICES = \[\[1, '单路'\], \[2, '2 列'\], \[3, '3 列'\]\]/.test(source))
-  check('布局偏好进 localStorage', /dsh-bili-live\.grid-cols/.test(source))
+  // M9：选择器与 localStorage 偏好已删除，排布由格数决定（见「M9 布局」一节）
+  check('工具栏里没有布局选择器', !/LAYOUT_CHOICES/.test(source))
+  check('不再读写布局偏好键（只在注释里提到旧键）', !/getItem\('dsh-bili-live\.grid-cols'\)/.test(source))
   check('多格走 CSS grid（cols 列 × rows 行，1fr 均分）',
     /gridTemplateColumns: 'repeat\(' \+ m\.cols \+ ', minmax\(0, 1fr\)\)'/.test(source) &&
     /gridTemplateRows: 'repeat\(' \+ m\.rows \+ ', minmax\(0, 1fr\)\)'/.test(source))

@@ -467,27 +467,15 @@ window.__ModuleLoader__.load({
     /** 拖动开始时的载荷（dragstart 只有 dataTransfer，塞不进对象）。 */
     let draggingRoom = null
 
-    // ─────────────── M6：导播台 / 出圈 / 录制（模块级，所有路共享） ───────────────
+    // ─────────────── 面板同步 / 出圈 / 录制（模块级，所有路共享） ───────────────
+
     /**
-     * 导播开关的持久化键。
+     * 面板同步间隔（上报给 Host，供模型工具读）。
      *
-     * 缺省**关**。这条很关键：自动切焦点是会打断人的行为，
-     * 不能第一次装好就擅自开始动 —— 用户得先知道有这回事，
-     * 再决定要不要交给它。
+     * 不再有任何"自动跟播"的偏好键：Solo 与自动导播都已删除，
+     * 声音只剩「一键静音」这一个**运行态**开关（不持久化 —— 重启后默认有声音，
+     * 这是更安全的缺省：用户不会因为上次静音过就以为插件坏了）。
      */
-    const DIRECTOR_KEY = 'dsh-bili-live.director'
-
-    function readDirectorPref() {
-      const s = store()
-      return s !== null && s.getItem(DIRECTOR_KEY) === '1'
-    }
-
-    function writeDirectorPref(value) {
-      const s = store()
-      if (s !== null) s.setItem(DIRECTOR_KEY, value ? '1' : '0')
-    }
-
-    /** 面板同步间隔（上报给 Host，供模型工具读）。 */
     const DIRECTOR_POLL_MS = 5000
 
     /**
@@ -1876,20 +1864,59 @@ window.__ModuleLoader__.load({
 
     // ─────────────── 多路：单元格 ───────────────
     const MAX_CELLS = 9
-    const LAYOUT_CHOICES = [[1, '单路'], [2, '2 列'], [3, '3 列']]
+
+    /**
+     * 布局随格数**自动**决定（用户 2026-12-06 指定，不再有手动选择器）。
+     *
+     *   - 1 格：单路全尺寸；
+     *   - 2 格：**上下两行**（1 列 2 行）—— 面板是窄而高的右侧栏，两格左右并排会
+     *     各剩一条细缝，谁都看不清；上下叠放时每一格都能拿到整个面板宽度；
+     *   - 3~6 格：左右两列；
+     *   - 7~9 格：三列。
+     *
+     * 为什么按格数而不是按面板尺寸：用户的预期是"开第二路就变竖排"这种**稳定**的
+     * 行为，而面板会被随手拉大拉小。按尺寸算会让布局在拖动窗口时反复跳。
+     * 紧凑模式（格子小于阈值）另有独立判断，两者不冲突。
+     */
+    function autoCols(count) {
+      const n = Math.max(1, count | 0)
+      if (n <= 1) return 1
+      if (n === 2) return 1
+      if (n <= 6) return 2
+      return 3
+    }
+
+    /**
+     * 把一个元素从 from 挪到 to（拖拽排序的核心，纯函数）。
+     *
+     * 返回**新数组**，不改入参 —— 顺序是 React 的 key 之外的显式状态，
+     * 原地改会让"拖拽中"和"拖拽后"共用同一个引用，渲染就靠运气了。
+     *
+     * 越界一律夹到合法区间：拖到最前/最后是最常见的两个动作，
+     * 而浏览器的 dragover 给出的下标经常是 ±1 越界的。
+     */
+    function moveItem(list, from, to) {
+      const items = Array.isArray(list) ? list.slice() : []
+      const n = items.length
+      if (n === 0) return items
+      const a = Math.max(0, Math.min(n - 1, from | 0))
+      const b = Math.max(0, Math.min(n - 1, to | 0))
+      if (a === b) return items
+      const [moved] = items.splice(a, 1)
+      items.splice(b, 0, moved)
+      return items
+    }
 
     /**
      * 宫格的几何：几列几行。
      *
-     * 抽成纯函数是为了离线自检 —— 这是宫格里唯一"算错了布局就乱"的部分：
-     *   - 1 格：单路全尺寸（cols=1, rows=1，容器走 flex 列布局）；
-     *   - 多格：按用户选的 `cols` 排，行数向上取整；
-     *   - 格数不足一列时（例如 2 格选 3 列），只给实际需要的列数，
-     *     不要把两个格子拉成两个大方块旁边空一格。
+     * 抽成纯函数是为了离线自检 —— 这是宫格里唯一"算错了布局就乱"的部分。
+     * `cols` 现在只来自 `autoCols(count)`；仍然接受显式参数，是为了让自检能
+     * 单独驱动几何换算而不必先造出那么多格子。
      */
     function gridMetrics(count, cols) {
       const n = Math.max(1, count | 0)
-      const c = Math.max(1, Math.min(3, cols | 0))
+      const c = Math.max(1, Math.min(3, (cols === undefined ? autoCols(n) : cols) | 0))
       if (n === 1) return { cols: 1, rows: 1, single: true }
       const effectiveCols = Math.min(c, n)
       return { cols: effectiveCols, rows: Math.ceil(n / effectiveCols), single: false }
@@ -1919,7 +1946,12 @@ window.__ModuleLoader__.load({
     const COMPACT_W = 260   // 格子宽小于这个值 → 紧凑模式
     const COMPACT_H = 200   // 或高小于这个值
 
-    function ChannelCell({ cell, visible, active, onActivate, onClose, login, onSendDanmaku, codec, onCodec, hevcOff, ducked, onRecordingChange }) {
+    function ChannelCell({
+      cell, visible, active, onActivate, onClose, login, onSendDanmaku, codec, onCodec, hevcOff,
+      ducked,
+      // ── M9 拖拽排序 ──
+      draggable, dragging, dropTarget, onDragStartCell, onDragOverCell, onDropCell, onDragEndCell,
+    }) {
       const { channel, dm } = cell
       const { player } = channel
       const { danmaku } = dm
@@ -2236,10 +2268,7 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer)
       }, [rec.on])
 
-      /** 把"这一路在录"告诉容器：导播换焦点前要避让它。 */
-      React.useEffect(() => {
-        if (typeof onRecordingChange === 'function') onRecordingChange(cell.id, rec.on)
-      }, [rec.on, cell.id])
+      // 录制状态只在这一格内部用（不再向容器上报：那个消费方是已删除的 Solo）。
 
       /**
        * 弹出系统级画中画（M6）。
@@ -2411,6 +2440,31 @@ window.__ModuleLoader__.load({
         // 整格可点：设为"当前路"；顺带收起紧凑面板 —— 点面板外算"取消"，
         // 这样即使按钮有什么意外，用户点一下画面也能退出（多一条退路）。
         onClick: () => { onActivate(cell.id); setPanelOpen(false) },
+        /**
+         * 整格作为落点。
+         *
+         * 只有把手能**发起**拖动，但**接受**落点的必须是整格 —— 用户拖过去时
+         * 鼠标大概率在画面中间，而不是在那条 8px 的窄条上。
+         * 这两个处理器只在真的有一次内部拖动时生效（`draggable` 为真），
+         * 所以不会干扰宿主的文件拖放。
+         */
+        onDragOver: draggable
+          ? (e) => {
+            if (typeof onDragOverCell === 'function') {
+              e.preventDefault()
+              if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+              onDragOverCell()
+            }
+          }
+          : undefined,
+        onDrop: draggable
+          ? (e) => {
+            if (typeof onDropCell === 'function') {
+              e.preventDefault()
+              onDropCell(cell.id)
+            }
+          }
+          : undefined,
         style: {
           display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, minHeight: 0,
           // ★ flex:'1 1 auto' 必须写：单路时父容器是 flex column 且只有一个子项，
@@ -2420,11 +2474,56 @@ window.__ModuleLoader__.load({
           flex: '1 1 auto',
           padding: 3, boxSizing: 'border-box', position: 'relative',
           overflow: 'hidden',   // ★ 多宫格时任何溢出都裁在格内，不会压到相邻格子
-          border: active ? '1px solid var(--dsw-alias-brand-primary)' : '1px solid var(--dsw-alias-border-l1)',
+          // 拖到这一格上方时加一圈高亮：用户得知道"放这里会插到哪个位置"
+          border: (dragging || dropTarget)
+            ? '2px solid var(--dsw-alias-brand-primary)'
+            : (active ? '1px solid var(--dsw-alias-brand-primary)' : '1px solid var(--dsw-alias-border-l1)'),
+          opacity: dragging ? 0.55 : 1,
           borderRadius: 4,
           background: 'var(--dsw-alias-bg-layer-2)',
         },
       },
+        /**
+         * ── 拖拽把手（M9）──
+         *
+         * 只有多路时给（单路没什么可排的）。它是**独立的一条窄条**而不是整格可拖：
+         * 格子里有 video 控件、输入框、音量滑块，整格可拖会跟它们抢指针。
+         * `cursor: grab` 是对用户唯一可靠的提示。
+         */
+        draggable && h('div', {
+          draggable: true,
+          onDragStart: (e) => {
+            // 只有从这条把手发起才算排序；格子里其他地方的拖拽不参与
+            try {
+              e.dataTransfer.effectAllowed = 'move'
+              // 某些浏览器要求必须 setData 才会真的开始拖
+              e.dataTransfer.setData('text/plain', cell.id)
+            } catch { /* 忽略 */ }
+            if (typeof onDragStartCell === 'function') onDragStartCell(cell.id)
+          },
+          onDragEnd: () => {
+            if (typeof onDragEndCell === 'function') onDragEndCell()
+          },
+          onDragOver: (e) => {
+            e.preventDefault()
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+          },
+          onDrop: (e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            if (typeof onDropCell === 'function') onDropCell(cell.id)
+          },
+          title: '按住这里拖动，可以调整这一格的顺序',
+          'aria-label': '拖动调整顺序',
+          style: {
+            flex: '0 0 auto', height: 8, borderRadius: 3, cursor: 'grab',
+            background: dragging
+              ? 'var(--dsw-alias-brand-primary)'
+              : 'var(--dsw-alias-border-l2)',
+            opacity: dragging ? 1 : 0.55,
+          },
+        }),
+
         // ── 工具行：房间号 / 播放 / 停止 / 关闭 ──
         // 紧凑模式下整行不渲染：9 路时它折成 3 行，比画面还高。
         !compact && h('div', { style: { ...S.row, gap: 3, flex: '0 0 auto', flexWrap: 'nowrap' } },
@@ -3306,7 +3405,12 @@ window.__ModuleLoader__.load({
       }
       const store = cellsRef.current
       const [cells, setCells] = React.useState(store.list)
-      const [cols, setCols] = React.useState(() => readLayoutPref())
+      /**
+       * 布局**派生**自格数，不再有 state、也不再持久化偏好。
+       * （旧版有「单路 / 2 列 / 3 列」选择器和 localStorage 键；
+       *   用户 2026-12-06 要求按格数自动决定，选择器一并去掉。）
+       */
+      const cols = autoCols(cells.length)
       const [activeId, setActiveId] = React.useState(store.list[0] ? store.list[0].id : '')
 
       // ── M3：登录态 / 扫码对话框（容器级，所有格子共享）──
@@ -3364,9 +3468,8 @@ window.__ModuleLoader__.load({
         s.list = [...s.list, cell]
         setCells(s.list)
         setActiveId(cell.id)
-        // 第一次加格子：如果用户从没改过布局，自动切到 2 列（并写进偏好），
-        // 省得他还要去点选择器。改过的话尊重用户的选择。
-        if (s.list.length === 2 && cols === 1 && readLayoutPref() === 1) onLayout(2)
+        // 布局随格数自动变（1→单路、2→上下、3~6→两列、7~9→三列），
+        // 不需要在这里手动切任何东西。
       }
 
       function removeCell(id) {
@@ -3379,14 +3482,7 @@ window.__ModuleLoader__.load({
         s.list = next
         setCells(next)
         if (activeId === id) setActiveId(next[0].id)
-        // 回到单路：布局选择器回到「单路」(1)，与全尺寸单路一致
-        if (next.length === 1 && cols !== 1) onLayout(1)
-      }
-
-      function onLayout(value) {
-        const next = Number(value)
-        setCols(next)
-        writeLayoutPref(next)
+        // 回到单路时布局自动回到全尺寸，同样不需要手动处理
       }
 
       // ── M3：登录操作（容器级）──
@@ -3580,7 +3676,6 @@ window.__ModuleLoader__.load({
         setActiveId(cell.id)
         setFollowingOpen(false)
         stopFollowPoll()
-        if (s.list.length === 2 && cols === 1 && readLayoutPref() === 1) onLayout(2)
       }
 
       // ── M5.1：顶部栏头像点击 → 复用同一个开播入口 ──
@@ -3614,102 +3709,64 @@ window.__ModuleLoader__.load({
         }
       }
 
-      // ─────────────────────────── M6 · 导播台 ───────────────────────────
+      // ─────────────────────────── M9 · 声音 ───────────────────────────
       //
-      // 一句话：**9 路同开时，真正该出声的只有一路；哪一路该出声，是会变的。**
+      // 用户 2026-12-06：删掉「全部出声 / 只听这路」那套，换成一个**一键静音**。
       //
-      // 它解决的不是"多路怎么看"（宫格已经解决了），而是"多路怎么听"：
-      // 手动调音量在做一件 24 小时持续的活，而热度本身就在告诉你答案。
+      // 理由和之前砍掉自动导播是同一个：那套按钮的语义是"焦点决定听谁"，
+      // 而要听谁其实一句话就够 —— 要么都听，要么都别听。
+      // 多路静音之后想单听某一路，用那一格自带的音量/静音即可，不需要额外的全局模式。
       //
-      // 与 multiview 的焦点闪避是**两种东西**：
-      //   那边 —— 焦点由用户点，其余路音量降到 20%；用户不动，声音就不动。
-      //   这边 —— 焦点由弹幕热度自己移动，且带迟滞、冷却、预热、手动接管四条闸。
-      // 用户点一下任意格子 = 接管，导播当轮放弃（见 onActivate 包装）。
-      /**
-       * ── M6 · 跟播（**完全手动**）──
-       *
-       * 这一版砍掉了上一版的自动导播（热度排序、迟滞、冷却、预热、接管窗口）。
-       * 理由很直接：那套规则要用户先理解"它凭什么切"，而绝大多数人的真实需求
-       * 只是"我现在只想听第 2 路" —— 点一下就完了，不需要一个会自己动的算法。
-       *
-       * 现在的语义只有两条，都能一眼看懂：
-       *   1. 默认**所有路都出声**，用户自己用每格自带的音量/静音控制；
-       *   2. 点工具栏的「只听这路」→ 只留焦点那一路出声，其余静音；
-       *      再点一次「恢复全部」→ 所有路回到各自原来的音量。
-       *
-       * 实现上不再乘系数，而是直接 mute：`<video>.muted` 是浏览器原生语义，
-       * 不参与音量数值，所以不存在"用户的音量被算法改小"这类问题
-       * （上一版正是因为要乘 DUCK_LEVEL，才引出那一串回写/还原的麻烦）。
-       */
-      const [soloOn, setSoloOn] = React.useState(() => readDirectorPref())
-      /** 哪些房间当前因为"只听这一路"而被静音。 */
-      const [soloMutedRooms, setSoloMutedRooms] = React.useState([])
-      /** 录制中的格子 id：切换焦点、Solo 都不该动它。 */
-      const recordingCells = React.useRef(new Set())
+      // 所以这里只剩一个布尔：muteAll。它只写 `<video>.muted`，
+      // **不碰任何一格的 volume** —— 取消静音时每一路自动回到用户自己的音量。
+      const [muteAll, setMuteAll] = React.useState(false)
       const activeIdRef = React.useRef(activeId)
       activeIdRef.current = activeId
 
-      function setCellRecording(id, on) {
-        if (on) recordingCells.current.add(id)
-        else recordingCells.current.delete(id)
-      }
-      function isRecordingCell(id) { return recordingCells.current.has(id) }
-
-      /**
-       * 录制中的格子不参与 Solo 静音：用户正在录这一路，把它的声音掐掉
-       * 等于毁掉这段素材的现场。Solo 重算时要把它们排除在外。
-       */
-
-      /** 当前焦点那一路的房间号。 */
-      function activeRoomId() {
-        const cell = cellsRef.current.list.find((c) => c.id === activeIdRef.current)
-        return cell ? String((cell.channel.player && cell.channel.player.roomId) || '') : ''
+      function toggleMuteAll() {
+        setMuteAll((prev) => !prev)
       }
 
       /**
-       * 按 Solo 状态重算"该静音哪几路"。
+       * 点格子 = 切焦点（只影响高亮边框和「当前路」的发弹幕框）。
        *
-       * 抽成函数是因为它要在三个地方被调用：开关 Solo、切焦点、格子增删。
-       * 每次都是**从头算**（不是增量改），避免"关掉一路后有几路永远静音着"
-       * 这种越用越脏的状态。
-       */
-      function applySolo(on) {
-        if (!on) { setSoloMutedRooms([]); return }
-        const keep = activeRoomId()
-        setSoloMutedRooms(cellsRef.current.list
-          .map((c) => String((c.channel.player && c.channel.player.roomId) || ''))
-          .filter((roomId) => roomId && roomId !== keep))
-      }
-
-      function toggleSolo() {
-        const next = !soloOn
-        setSoloOn(next)
-        writeDirectorPref(next)
-        applySolo(next)
-      }
-
-      /**
-       * 点格子：切焦点；Solo 开着时顺带把"该静音谁"跟着挪过去。
-       *
-       * 不再有"接管窗口"：焦点就是用户的动作，不需要跟算法抢。
+       * 不再联动声音：一键静音是全局的，跟焦点无关。
        */
       function activateCell(id) {
         setActiveId(id)
         activeIdRef.current = id
-        if (soloOn) {
-          const cell = cellsRef.current.list.find((c) => c.id === id)
-          const keep = cell ? String((cell.channel.player && cell.channel.player.roomId) || '') : ''
-          setSoloMutedRooms(cellsRef.current.list
-            .map((c) => String((c.channel.player && c.channel.player.roomId) || ''))
-            .filter((roomId) => roomId && roomId !== keep))
-        }
       }
 
-      // 格子增删后重算一次：关掉一路之后原来被静音的那几路要跟着更新。
-      React.useEffect(() => {
-        if (soloOn) applySolo(true)
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, [cells.length, soloOn])
+      // ── 拖拽排序（用户 2026-12-06 要求）──
+      //
+      // 为什么用原生 HTML5 拖放而不是指针事件手搓：格子内部有 `<video controls>`、
+      // 输入框、滑块。手搓的 pointer 拖拽要么和它们抢事件，要么需要给每个子元素
+      // 加"不拖"标记 —— 而原生 drag 只从我们指定的 handle 发起，天然不打架。
+      //
+      // 做法：**拖拽把手是格子顶部的一条窄条**，不是整个格子。整格可拖会让
+      // 用户想选中标题文字或点输入框时误触发拖动。
+      const [dragId, setDragId] = React.useState('')
+      const [dropIndex, setDropIndex] = React.useState(-1)
+
+      /** 把 from 那一格挪到 to 位置，并保持焦点不变。 */
+      function reorderCell(fromId, to) {
+        const s = cellsRef.current
+        const from = s.list.findIndex((c) => c.id === fromId)
+        if (from < 0) return
+        const next = moveItem(s.list, from, to)
+        if (next.length !== s.list.length) return
+        // 顺序没变就别 setState（拖回原处会产生一次无意义的重渲染）
+        if (next.every((c, i) => c === s.list[i])) return
+        // ★ 原地替换 list 并保持**同一批 cell 对象**：React 的 key 仍是 cell.id，
+        //   所以重排只移动 DOM 顺序，`<video>` / hls / 弹幕 canvas 都不会被重建。
+        s.list = next
+        setCells(next)
+      }
+
+      function endDrag() {
+        setDragId('')
+        setDropIndex(-1)
+      }
 
       /**
        * 面板同步：只做两件事 —— 上报"此刻有什么"，取走模型的排队指令。
@@ -3784,11 +3841,12 @@ window.__ModuleLoader__.load({
       return h('div', { style: S.root },
         // ── 工具栏：布局 / 新开一路 / 编码 / 登录 ──
         h('div', { style: S.toolbar },
-          h('select', {
-            style: { ...S.select, height: 26 }, value: String(cols), 'aria-label': '宫格布局',
-            onChange: (e) => onLayout(e.target.value),
-          }, LAYOUT_CHOICES.map(([value, label]) =>
-            h('option', { key: value, value: String(value) }, label))),
+          // 布局不再可选：显示当前排布，用户一眼知道"为什么是这样"
+          cells.length > 1 && h('span', {
+            style: { ...S.meta, flex: '0 0 auto' },
+            title: '排布随窗口数量自动变化：2 路上下、3~6 路两列、7~9 路三列',
+          }, m.cols + ' 列'),
+
           h('button', {
             style: { ...S.btnPrimary, height: 26 }, onClick: addCell,
             disabled: cells.length >= MAX_CELLS,
@@ -3796,21 +3854,25 @@ window.__ModuleLoader__.load({
           }, '+ 新开一路'),
           h('span', { style: S.meta }, cells.length + '/' + MAX_CELLS),
           /**
-           * 导播台开关（M6）。
+           * 一键静音（用户 2026-12-06 指定的替换品）。
            *
-           * 只在多路时出现 —— 单路没有"该听谁"的问题，摆在那里只是噪音。
-           * 开/关永远看得见（关掉之后必须能开回来，§1.4.1 的同一条教训）。
+           * 替代了原来的「全部出声 / 只听这路」两态按钮：那个按钮表达的是
+           * "焦点决定听谁"，而实际需求只有"全都要 / 全都不要"。
+           * 多路都静音后想单听某一路，用那一格自带的音量/静音即可。
+           *
+           * 只在多路时出现 —— 单路有自己的静音键，再给一个全局的只是噪音。
+           * 两个状态都看得见（关掉之后必须能开回来，§1.4.1 的同一条教训）。
            */
           cells.length > 1 && h('button', {
-            style: soloOn
-              ? { ...S.btn, height: 26, padding: '0 8px', borderColor: 'var(--dsw-alias-brand-primary)', color: 'var(--dsw-alias-brand-primary)' }
+            style: muteAll
+              ? { ...S.btn, height: 26, padding: '0 8px', borderColor: 'var(--dsw-alias-state-error-primary)', color: 'var(--dsw-alias-state-error-primary)' }
               : { ...S.btn, height: 26, padding: '0 8px' },
-            onClick: (e) => { e.stopPropagation(); toggleSolo() },
-            'aria-pressed': soloOn ? 'true' : 'false',
-            title: soloOn
-              ? '现在只有焦点那一路出声。点一下恢复所有路的声音（也可以点别的格子换听哪一路）'
-              : '只留焦点那一路的声音，其余静音。点任意格子换听哪一路',
-          }, soloOn ? '只听这路' : '全部出声'),
+            onClick: (e) => { e.stopPropagation(); toggleMuteAll() },
+            'aria-pressed': muteAll ? 'true' : 'false',
+            title: muteAll
+              ? '所有路都已静音。点一下恢复各自的声音（每一路回到你自己设的音量）'
+              : '一键静音：把开着的所有路全部静音，不动你的音量设置',
+          }, muteAll ? '已静音 · 点此恢复' : '一键静音'),
           h('span', { style: { flex: '1 1 auto' } }),
           // 编码：统一对所有格子生效
           h('select', {
@@ -3834,9 +3896,9 @@ window.__ModuleLoader__.load({
               }, '登录'),
         ),
 
-        // ── M6：Solo 的一句话说明 ──
-        // 声音被静音了必须有可见的解释，否则用户会以为那几路坏了。
-        soloOn && h('div', {
+        // ── 一键静音的说明条 ──
+        // 多路同时没声音，必须有一句话解释，否则用户以为全坏了。
+        muteAll && h('div', {
           style: {
             flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: 6,
             padding: '2px 6px', borderRadius: 4, fontSize: 10, lineHeight: 1.35,
@@ -3845,14 +3907,9 @@ window.__ModuleLoader__.load({
             border: '1px solid var(--dsw-alias-border-l1)',
           },
         },
-          h('span', { style: { flex: '0 0 auto', color: 'var(--dsw-alias-brand-primary)' } }, '只听'),
+          h('span', { style: { flex: '0 0 auto', color: 'var(--dsw-alias-state-error-primary)' } }, '静音'),
           h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-            (function () {
-              const cell = cells.find((c) => c.id === activeId)
-              const title = cell && cell.channel.player.room && cell.channel.player.room.title
-              return (title || activeRoomId() || '焦点那一路')
-                + (soloMutedRooms.length ? ' · 另外 ' + soloMutedRooms.length + ' 路已静音' : '')
-            })()),
+            '所有路已静音，音量设置没动；点工具栏「已静音 · 点此恢复」或任一格的喇叭即可出声'),
         ),
 
         // ── M5：关注主播下拉栏 ──
@@ -3940,6 +3997,10 @@ window.__ModuleLoader__.load({
         // 单路：全尺寸；多路：grid，行高按容器可用高度均分。
         // 用 flex:1 的容器 + grid 的 1fr 让高度自然分配，而不是写死像素。
         h('div', {
+          // 拖拽经过容器本身时也要 preventDefault：否则落在两格之间的缝隙上松手，
+          // 浏览器会当成"无效放置"直接取消，用户的拖动就白做了。
+          onDragOver: (e) => { if (dragId) e.preventDefault() },
+          onDrop: (e) => { if (dragId) { e.preventDefault(); endDrag() } },
           style: single
             ? { flex: '1 1 auto', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }
             : {
@@ -3950,8 +4011,7 @@ window.__ModuleLoader__.load({
                 gap: 6,
               },
         },
-          cells.map((cell) => {
-            const roomId = String((cell.channel.player && cell.channel.player.roomId) || '')
+          cells.map((cell, index) => {
             return h(ChannelCell, {
               key: cell.id, cell, login,
               visible: visible,
@@ -3960,12 +4020,28 @@ window.__ModuleLoader__.load({
               onClose: removeCell,
               onSendDanmaku: sendDanmaku,
               codec: codec,
-              // 导播只压"不是焦点、且不是正在录"的那几路：
-              // 焦点路天生该出声，录制路不能被改音量（那是正在写的素材）
-              // Solo 开着时，除焦点那一路之外全部静音。
-              // 用房间号判断而不是格 id：同一房间可能被删掉又重开，格 id 会变。
-              ducked: Boolean(soloOn && roomId && soloMutedRooms.includes(roomId)),
-              onRecordingChange: setCellRecording,
+              // 一键静音：所有路一起静音。走 muted，不动各自的 volume。
+              ducked: muteAll,
+
+              // ── M9 拖拽排序 ──
+              // 只有多路时给把手：单路没什么可排的。
+              draggable: cells.length > 1,
+              dragging: dragId === cell.id,
+              dropTarget: dropIndex === index && Boolean(dragId) && dragId !== cell.id,
+              onDragStartCell: (id) => { setDragId(id); setDropIndex(index) },
+              onDragOverCell: () => {
+                if (!dragId) return
+                setDropIndex(index)
+              },
+              onDropCell: (targetId) => {
+                if (!dragId) return
+                if (dragId !== targetId) {
+                  const to = cellsRef.current.list.findIndex((c) => c.id === targetId)
+                  if (to >= 0) reorderCell(dragId, to)
+                }
+                endDrag()
+              },
+              onDragEndCell: endDrag,
             })
           }),
         ),
@@ -4027,16 +4103,8 @@ window.__ModuleLoader__.load({
       error: '出错',
     }
 
-    const LAYOUT_KEY = 'dsh-bili-live.grid-cols'
-    function readLayoutPref() {
-      const s = store()
-      const raw = s ? Number(s.getItem(LAYOUT_KEY)) : NaN
-      return raw === 2 || raw === 3 ? raw : 1
-    }
-    function writeLayoutPref(value) {
-      const s = store()
-      if (s !== null) s.setItem(LAYOUT_KEY, String(value))
-    }
+    // 布局偏好已删除：排布由格数决定（见 autoCols）。
+    // 旧键 dsh-bili-live.grid-cols 留在 localStorage 里也无害 —— 不再读它。
 
 
     /** 弹幕状态文案（只有这一处映射，别在按钮上再写一套）。 */
@@ -4241,7 +4309,7 @@ window.__ModuleLoader__.load({
       __test__: {
         laneAvailable, danmakuColor, tickerEntry, DANMAKU, readEnabledPref, writeEnabledPref,
         createDanmaku, createChannel, navigationRoomId, hasOpenTab,
-        gridMetrics, MAX_CELLS, LAYOUT_CHOICES, readLayoutPref, writeLayoutPref,
+        gridMetrics, MAX_CELLS, autoCols, moveItem,
         // M5：关注列表分组 / 去重 / 满 9 格判定，纯函数，自检钉死
         groupFollowings, findCellByRoom, canOpenMore, FOLLOW_STATUS_TTL, FOLLOW_LIST_TTL,
         // M5.3：空播放器复用 + 直接起播
@@ -4252,7 +4320,7 @@ window.__ModuleLoader__.load({
         // M7：壁纸层
         WALLPAPER_SLOT, WALLPAPER_ENTRY_ID, WALLPAPER_MIME, WALLPAPER_EVENT, requestWallpaper,
         // M6：导播台偏好 / 出圈 / 录制的纯函数（自检钉死）
-        readDirectorPref, writeDirectorPref, DIRECTOR_POLL_MS,
+        DIRECTOR_POLL_MS,
         pickRecorderMime, formatDuration, recordingFileName, RECORDER_MIMES,
       },
       apply(ctx) {

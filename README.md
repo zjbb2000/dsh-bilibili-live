@@ -10,10 +10,13 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
 
 ## What it does
 
-- **One tab, up to nine rooms.** The grid layout switches between one, two, and three
-  columns; each cell has its own independent video, danmaku layer, volume, and quality menu.
-  Cells below about 260×200 px collapse to a compact mode that keeps only the picture and a
-  `⋯` button, so a nine-way grid stays watchable.
+- **One tab, up to nine rooms, with the arrangement following the count.** One room fills the
+  panel; **two rooms stack as two rows**; three to six use two columns; seven to nine use three.
+  Nothing to choose, and it does not jump around while you drag the sidebar. Each cell has its
+  own video, danmaku layer, volume, and quality menu. **Drag the narrow handle at the top of a
+  cell to reorder**, effective immediately — reordering reuses the same cell objects, so a
+  playing picture never blinks. Cells below about 260×200 px collapse to a compact mode that
+  keeps only the picture and a `⋯` button, so a nine-way grid stays watchable.
 - **Realtime danmaku.** The Host keeps exactly one upstream WebSocket per room and fans it out
   to every viewer over SSE, so several cells watching the same room share one connection.
   Comments, gifts, guard purchases, and super chats are rendered; the layer can be turned off,
@@ -27,12 +30,10 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
   full list, grouped into live, rerun, and offline.
 - **Rooms that are not live.** A room with no live stream plays that streamer's most recently
   published replay as on-demand video, instead of showing an error.
-- **One room, or all of them.** With several rooms open, `只听这路` keeps sound on the focused
-  cell and mutes the rest; clicking it again restores every room, and clicking any other cell
-  moves the sound there. There is no automatic switching — which room you hear is your decision,
-  not a guess. (An earlier version ranked rooms by danmaku volume and moved the sound on its own;
-  the rules needed explaining before they could be trusted, which made it worse than doing
-  nothing. It was removed.)
+- **One button to mute everything.** With several rooms open, `一键静音` mutes all of them at
+  once and clicking it again restores them. It only touches mute, never the volume you set, so
+  each room comes back at its own level. To hear just one room, use that cell's own volume or
+  speaker; there is no extra "which one do you hear" mode.
 - **Drag an avatar onto the conversation.** Dropping a live streamer avatar from the session
   header onto the chat area plays that room behind the whole interface, like a wallpaper: the
   sidebar and composer become translucent and a radial scrim keeps the centre readable. A
@@ -66,11 +67,12 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
    panel toolbar and scan the QR code with the Bilibili app.
 4. Hover over a playing video to see its title, status, and stream details at the top of the
    picture.
-5. With more than one cell open, `只听这路` keeps sound on the focused cell only; click any
-   other cell to move the sound there, and click the button again to restore every room.
-6. The two small buttons at the lower left of a playing cell pop it out to picture-in-picture
+5. With more than one cell open, `一键静音` mutes every room at once; click it again to restore
+   them. To hear a single room, use that cell's own controls.
+6. Drag the narrow handle at the top of a cell to reorder the grid.
+7. The two small buttons at the lower left of a playing cell pop it out to picture-in-picture
    and start or stop a local recording.
-7. Drag a streamer avatar from the session header onto the conversation to use that room as a
+8. Drag a streamer avatar from the session header onto the conversation to use that room as a
    background.
 
 ## Requirements and limitations
