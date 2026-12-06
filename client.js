@@ -15,12 +15,15 @@
  */
 
 window.__ModuleLoader__.load({
-  id: 'dsh-bili-live',
+  // ★ 必须等于 package.json 的 name，否则 client 半静默不加载（plan §1.2）。
+  //   localStorage 的键（dsh-bili-live.*）与日志前缀保持不变：改它们会让
+  //   已装用户的弹幕开关 / 宫格布局偏好静默丢失，而它们不参与任何身份解析。
+  id: 'dsh-bilibili-live',
   factory(require) {
     const React = require('react')
     const h = React.createElement
 
-    const TAB_ID = 'dsh-bili-live'
+    const TAB_ID = 'dsh-bilibili-live'
     const KIND = 'bili-live'
 
     /** 路由前缀（Host 可经 index injection 覆盖；没有就用默认值）。 */
@@ -2144,7 +2147,7 @@ window.__ModuleLoader__.load({
     //      由 PlayerBody 消费，复用 M5 已有的 openFromFollowing（满 9 格/去重都走同一入口）；
     //   3. 轮询只在页面可见时跑，隐藏立即停（§6.3 第 7 条）。
     const HEADER_SLOT = 'conversation.session.header.utilities'
-    const HEADER_ENTRY_ID = 'dsh-bili-live.live-now'
+    const HEADER_ENTRY_ID = 'dsh-bilibili-live.live-now'
     const HEADER_POLL_MS = 60 * 1000
     const MAX_HEADER_AVATARS = 5
     const OPEN_ROOM_EVENT = 'dsh-bili-live:open-room'

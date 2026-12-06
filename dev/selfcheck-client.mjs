@@ -12,12 +12,19 @@
  * 渲染正确性只能靠真浏览器，但"注册漏了"是纯逻辑问题，可以在这里钉死。
  */
 
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLIENT = join(HERE, '..', 'client.js')
+/**
+ * 包元数据。断言一律读 package.json，而不是把包名写死在两处 ——
+ * 包名一旦改名（发布前就改过一次，从 dsh-bili-live 改为 dsh-bilibili-live），
+ * 写死的断言会要求你"改断言"，而不是"验证改名是否处处一致"。
+ */
+const PKG = JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8'))
+const PATCH = readFileSync(join(HERE, '..', 'cordis.patch.yml'), 'utf8')
 
 let failed = 0
 function check(name, condition, detail) {
@@ -63,7 +70,7 @@ const fakeReact = {
 new Function(readFileSync(CLIENT, 'utf8'))()
 
 check('client.js 调用了 __ModuleLoader__.load', registration !== undefined)
-check('注册 id 等于包名', registration.id === 'dsh-bili-live', registration.id)
+check('注册 id 等于包名', registration.id === PKG.name, registration.id)
 
 const mod = registration.factory((name) => {
   if (name === 'react') return fakeReact
@@ -125,7 +132,7 @@ mod.apply(ctx)
 
 check('注册了一个 tab 类型', log.tabTypes.length === 1, String(log.tabTypes.length))
 const def = log.tabTypes[0] || {}
-check('id 与包名相同', def.id === 'dsh-bili-live', def.id)
+check('id 与包名相同', def.id === PKG.name, def.id)
 check('kind 是 bili-live', def.kind === 'bili-live', def.kind)
 check('keepMounted 为 true（否则切停靠会断流）', def.keepMounted === true)
 // ★ M4 返工：多路是同一个 tab 内的宫格，**不**要 multiple。
@@ -158,7 +165,7 @@ check('M4 返工：不再往 shell.overlay 注册浮动按钮', overlayReg === u
 const headerReg = log.slotRegistrations.find((r) => r.name === 'conversation.session.header.utilities')
 check('M5.1：注册了顶部栏入口（conversation.session.header.utilities）', headerReg !== undefined)
 check('M5.1：顶部栏入口是 list slot，注册用 id 不是 key',
-  headerReg && typeof headerReg.id === 'string' && headerReg.id === 'dsh-bili-live.live-now' &&
+  headerReg && typeof headerReg.id === 'string' && headerReg.id === PKG.name + '.live-now' &&
   headerReg.key === undefined, JSON.stringify(headerReg))
 check('M4 返工 + M5.1：slot 注册恰好 body/title/顶部栏三处',
   log.slotRegistrations.length === 3, String(log.slotRegistrations.length))
@@ -447,7 +454,7 @@ console.log('M5.1：顶部栏入口 / 在播头像（纯函数 + 静态契约）
   check('顶部栏 slot 是会话标题栏右侧 utilities',
     HEADER_SLOT === 'conversation.session.header.utilities', HEADER_SLOT)
   check('入口 id 带包名前缀（避免和宿主 utilities 撞车）',
-    HEADER_ENTRY_ID === 'dsh-bili-live.live-now', HEADER_ENTRY_ID)
+    HEADER_ENTRY_ID === PKG.name + '.live-now', HEADER_ENTRY_ID)
   check('顶部栏 60s 轮询', HEADER_POLL_MS === 60000, String(HEADER_POLL_MS))
 
   const statuses = {
@@ -884,6 +891,96 @@ mod.apply(i.ctx)
 await new Promise((r) => setTimeout(r, 700))
 check('M4 返工：裸 contentId 的 tab → 不重复打开', i.log.openTabCalls === 0, String(i.log.openTabCalls))
 check('M4 返工：hasOpenTab 对裸 contentId 为 true', mod.__test__.hasOpenTab(i.right) === true)
+
+console.log('可发布状态：包元数据 / 名称一致性 / 文档资源（发布前必须绿）')
+{
+  const source = readFileSync(CLIENT, 'utf8')
+
+  // ── 名称三处一致 ──
+  // 这是 §1.2 那个"静默不加载"的坑：package.json 缺 "./package.json" export
+  // 或 client.js 的 id 与包名不一致，症状完全一样且零报错。
+  check('package.json name 与 client.js 的 loader id 一致', registration.id === PKG.name, registration.id)
+  check('package.json name 与 tab definition.id 一致', def.id === PKG.name, def.id)
+  check('package.json name 与 cordis.patch.yml 的 row name 一致',
+    PATCH.includes('name: ' + PKG.name), PKG.name)
+  check('patch 的 row id 与包名一致', PATCH.includes('id: ' + PKG.name))
+  check('包名符合 npm 命名规则',
+    /^(@[a-z0-9-]+\/)?[a-z0-9][a-z0-9._-]*$/.test(PKG.name) && PKG.name.length <= 214, PKG.name)
+
+  // ── 不再 private（private 会让 npm publish 直接失败、索引生成器跳过）──
+  check('package.json 不是 private', PKG.private === undefined || PKG.private === false,
+    String(PKG.private))
+  check('声明了 license', typeof PKG.license === 'string' && PKG.license.length > 0, PKG.license)
+  check('声明了 engines.dsh（安装时的版本门禁）',
+    PKG.engines && typeof PKG.engines.dsh === 'string' && PKG.engines.dsh.length > 0,
+    JSON.stringify(PKG.engines))
+  check('author 已填（不是占位符）',
+    typeof PKG.author === 'string' && PKG.author.length > 0 && !/GITHUB_USERNAME/.test(PKG.author),
+    PKG.author)
+  check('repository / homepage 指向真实地址（不是占位符）',
+    typeof PKG.homepage === 'string' && !/GITHUB_USERNAME/.test(PKG.homepage),
+    PKG.homepage)
+
+  // ── 运行期必需文件必须随包分发 ──
+  // files 只影响 npm pack / 索引安装；本地目录安装是链接，永远能看到全部文件，
+  // 所以"本地能跑"证明不了"打包后能跑" —— 这条断言就是那个差值。
+  const files = Array.isArray(PKG.files) ? PKG.files : []
+  for (const required of ['index.js', 'client.js', 'bili.js', 'danmaku.js',
+    'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'assets', 'docs']) {
+    check('files 包含 ' + required, files.includes(required))
+  }
+  check('files 包含 README（npm 页与详情页回退）', files.includes('README.md'))
+  check('files 包含 LICENSE', files.includes('LICENSE'))
+  check('files 未包含 dev/（自检脚本不随包分发）', !files.some((f) => f.startsWith('dev')))
+  check('files 未包含 node_modules', !files.some((f) => f.startsWith('node_modules')))
+
+  // ── 详情文档与图标 ──
+  const detail = PKG.name && JSON.parse(readFileSync(join(HERE, '..', 'locale', 'en.json'), 'utf8'))
+  const zhLocale = JSON.parse(readFileSync(join(HERE, '..', 'locale', 'zh.json'), 'utf8'))
+  check('locale/en.json 有 meta.title 与 meta.description',
+    Boolean(detail.meta && detail.meta.title && detail.meta.description))
+  check('locale/zh.json 有中文标题与描述',
+    Boolean(zhLocale.meta && zhLocale.meta.title && zhLocale.meta.description))
+  check('两种语言都声明了 meta.detail', detail.meta.detail && zhLocale.meta.detail)
+  check('meta.detail 指向 docs/ 下的 .md',
+    /^docs\/[^/]+\.md$/.test(String(detail.meta.detail)), detail.meta.detail)
+  for (const [localeName, localeJson] of [['en', detail], ['zh', zhLocale]]) {
+    const target = join(HERE, '..', localeJson.meta.detail)
+    check(`locale/${localeName}.json 的 meta.detail 文件存在`, existsSync(target))
+    if (existsSync(target)) {
+      const body = readFileSync(target, 'utf8').trim()
+      check(`locale/${localeName} 的详情文档只有一张图（一行）`, body.split('\n').length === 1)
+      check(`locale/${localeName} 的详情图有替代文本`,
+        /^!\[[^\]]{10,}\]\([^)]+\.svg\)$/.test(body), body.slice(0, 60))
+      const img = join(HERE, '..', 'docs', 'preview.svg')
+      check(`locale/${localeName} 的详情图文件存在`, existsSync(img))
+      if (existsSync(img)) {
+        const svg = readFileSync(img, 'utf8')
+        check('详情图尺寸合规（640×300 viewBox）', /viewBox="0 0 640 300"/.test(svg))
+        check('详情图不含脚本/外链/文字（自包含）',
+          !/<script|on\w+=|<foreignObject|<image|href=|url\(http/.test(svg))
+      }
+    }
+  }
+  check('图标是合法 SVG 且体积合规',
+    existsSync(join(HERE, '..', 'icon.svg')) &&
+    readFileSync(join(HERE, '..', 'icon.svg')).length < 256 * 1024)
+
+  // ── 不含虚假承诺：agent 摘要能力属于未实现的 M6，绝不能出现在元数据里 ──
+  const metaText = [detail.meta.description, zhLocale.meta.description,
+    PKG.description, readFileSync(join(HERE, '..', 'README.md'), 'utf8')].join('\n')
+  check('元数据不承诺未实现的 agent 摘要能力',
+    !/summary|摘要|summarize/i.test(metaText))
+  check('元数据不再写错的路数（2~4 路）', !/2~4|2-4 路/.test(metaText))
+  check('元数据如实写明 9 路上限', /nine|9/.test(metaText))
+
+  // ── 第三方许可随包 ──
+  check('THIRD_PARTY_NOTICES 记录了 hls.js 与其许可',
+    /hls\.js/.test(readFileSync(join(HERE, '..', 'THIRD_PARTY_NOTICES.md'), 'utf8')) &&
+    /Apache/.test(readFileSync(join(HERE, '..', 'THIRD_PARTY_NOTICES.md'), 'utf8')))
+  check('hls.js 的原始 LICENSE 仍在 assets 里',
+    existsSync(join(HERE, '..', 'assets', 'hls.js.LICENSE')))
+}
 
 console.log(failed === 0 ? '\n全部通过' : `\n${failed} 项失败`)
 process.exitCode = failed === 0 ? 0 : 1

@@ -1,9 +1,31 @@
 {
-  "name": "dsh-bili-live",
-  "version": "0.5.6",
-  "private": true,
+  "name": "dsh-bilibili-live",
+  "version": "1.0.0",
   "type": "module",
-  "description": "B站直播面板：右侧停靠、可浮动、可拖动缩放，实时弹幕，支持 2~4 路同时监控。",
+  "description": "Bilibili live panel for DeepSeek Harness: dockable live rooms, realtime danmaku, up to 9 channels in one tab grid, and followed-streamers monitoring.",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "bilibili",
+    "bili",
+    "live",
+    "danmaku"
+  ],
+  "license": "MIT",
+  "author": "GITHUB_USERNAME",
+  "homepage": "https://github.com/GITHUB_USERNAME/dsh-bilibili-live#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GITHUB_USERNAME/dsh-bilibili-live.git"
+  },
+  "bugs": {
+    "url": "https://github.com/GITHUB_USERNAME/dsh-bilibili-live/issues"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.2-rc.5"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -20,7 +42,11 @@
     "locale/*.json",
     "docs",
     "icon.svg",
-    "assets"
+    "assets",
+    "README.md",
+    "README.zh.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "dsh": {
     "bundle": {

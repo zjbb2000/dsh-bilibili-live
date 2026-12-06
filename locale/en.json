@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Bilibili live",
-    "description": "A Bilibili live streaming panel docked to the right. Opens live rooms, renders realtime danmaku, and lets the agent read and summarize the stream. Docks by default, can be floated, dragged and resized."
+    "description": "A Bilibili live panel docked in the right sidebar. Watch up to nine rooms at once in a grid inside one tab, with realtime danmaku drawn over the video and sending your own danmaku after scanning a login QR code. After signing in, the streamer avatars in the session header show who is live; click one to start watching it, or hover the 看直播 entry for the full list of live streamers. A room that is not live plays its most recent published replay. Video is proxied through the local Host, and your Bilibili credentials are kept only in DSH's credential store.",
+    "detail": "docs/DETAIL.md"
   }
 }

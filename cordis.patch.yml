@@ -1,6 +1,9 @@
 # Bundle patch layer: loads this package's main entry as the host half.
 # The `dsh.client` declaration makes the web app load ./client.js as the browser half.
+#
+# `name` must equal package.json `name`, and client.js `__ModuleLoader__.load({ id })`
+# must equal it too — otherwise the client half silently never loads (plan §1.2).
 - insert:
-    - id: dsh-bili-live
-      name: dsh-bili-live
+    - id: dsh-bilibili-live
+      name: dsh-bilibili-live
       config: {}

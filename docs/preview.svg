@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300">
+  <!-- 背景：浅色卡片，两种主题下都可读（只做中性色，不依赖主题 token） -->
+  <rect width="640" height="300" rx="16" fill="#f5f6f8"/>
+
+  <!-- 左侧：会话区（顶部工具条 + 一条消息气泡），提示"面板在对话页右侧" -->
+  <rect x="32" y="36" width="300" height="228" rx="12" fill="#ffffff" stroke="#e2e6ec" stroke-width="2"/>
+  <rect x="52" y="54" width="120" height="10" rx="5" fill="#d9dee6"/>
+  <rect x="52" y="78" width="240" height="40" rx="10" fill="#eef1f5"/>
+  <rect x="64" y="92" width="150" height="7" rx="3.5" fill="#c9d1db"/>
+  <rect x="52" y="134" width="200" height="48" rx="10" fill="#e8f2fb"/>
+  <rect x="64" y="148" width="120" height="7" rx="3.5" fill="#a9c6e0"/>
+  <rect x="64" y="162" width="160" height="7" rx="3.5" fill="#bcd4e8"/>
+
+  <!-- 右侧：插件面板（红框位置） -->
+  <rect x="352" y="36" width="256" height="228" rx="12" fill="#ffffff" stroke="#FB7299" stroke-width="2.5"/>
+
+  <!-- 面板顶部：会话标题栏里的「看直播」入口 + 在播头像（带红点） -->
+  <rect x="364" y="48" width="52" height="16" rx="8" fill="#eef1f5"/>
+  <circle cx="430" cy="56" r="9" fill="#FB7299"/>
+  <circle cx="436" cy="62" r="3.5" fill="#e8425c" stroke="#ffffff" stroke-width="1.5"/>
+  <circle cx="452" cy="56" r="9" fill="#f0a6bd"/>
+  <circle cx="458" cy="62" r="3.5" fill="#e8425c" stroke="#ffffff" stroke-width="1.5"/>
+  <circle cx="474" cy="56" r="9" fill="#f5c4d3"/>
+  <circle cx="480" cy="62" r="3.5" fill="#e8425c" stroke="#ffffff" stroke-width="1.5"/>
+
+  <!-- 面板工具条：布局 / 新开一路 / 编码 -->
+  <rect x="364" y="76" width="42" height="14" rx="4" fill="#eef1f5"/>
+  <rect x="412" y="76" width="58" height="14" rx="4" fill="#fde8ef"/>
+  <rect x="476" y="76" width="40" height="14" rx="4" fill="#eef1f5"/>
+
+  <!-- 宫格：两路同时在播（左上黑色画面 + 弹幕色块，右上同样） -->
+  <rect x="364" y="98" width="112" height="72" rx="8" fill="#1b1b1f"/>
+  <rect x="372" y="108" width="46" height="6" rx="3" fill="#ffffff" opacity="0.85"/>
+  <rect x="372" y="120" width="34" height="6" rx="3" fill="#ffd28a" opacity="0.9"/>
+  <rect x="372" y="132" width="58" height="6" rx="3" fill="#bfe3ff" opacity="0.85"/>
+  <rect x="372" y="158" width="96" height="4" rx="2" fill="#ffffff" opacity="0.35"/>
+
+  <rect x="484" y="98" width="112" height="72" rx="8" fill="#1b1b1f"/>
+  <rect x="492" y="108" width="52" height="6" rx="3" fill="#ffffff" opacity="0.85"/>
+  <rect x="492" y="120" width="38" height="6" rx="3" fill="#ffd28a" opacity="0.9"/>
+  <rect x="492" y="132" width="44" height="6" rx="3" fill="#bfe3ff" opacity="0.85"/>
+  <rect x="492" y="158" width="96" height="4" rx="2" fill="#ffffff" opacity="0.35"/>
+
+  <!-- 悬停信息条：画面顶部半透明黑带（悬停才出现） -->
+  <rect x="364" y="98" width="112" height="18" rx="8" fill="#000000" opacity="0.45"/>
+  <rect x="484" y="98" width="112" height="18" rx="8" fill="#000000" opacity="0.45"/>
+
+  <!-- 第三路（2×2 宫格的空位以虚线示意"可再开一路"） -->
+  <rect x="364" y="182" width="112" height="68" rx="8" fill="#fafbfc" stroke="#d7dde5" stroke-width="2" stroke-dasharray="6 5"/>
+  <rect x="484" y="182" width="112" height="68" rx="8" fill="#1b1b1f"/>
+  <rect x="492" y="192" width="40" height="6" rx="3" fill="#ffffff" opacity="0.8"/>
+  <rect x="492" y="204" width="56" height="6" rx="3" fill="#bfe3ff" opacity="0.8"/>
+</svg>
