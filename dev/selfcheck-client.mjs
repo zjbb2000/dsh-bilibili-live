@@ -443,6 +443,66 @@ console.log('M5.3：点主播优先复用空闲播放器 + 直接起播（纯函
   check('同一格再次点播会换 token（能重新起播）', cell.pendingPlay.token > t1 && cell.pendingPlay.roomId === '5440')
 }
 
+console.log('M6：导播台偏好 / 出圈 / 录制（纯函数与静态契约）')
+{
+  const {
+    readDirectorPref, writeDirectorPref, DUCK_LEVEL, DIRECTOR_POLL_MS,
+    pickRecorderMime, formatDuration, recordingFileName,
+  } = mod.__test__
+  const source = readFileSync(CLIENT, 'utf8')
+
+  // ── 偏好：缺省必须是关 ──
+  storage.clear()
+  check('导播缺省关（自动切声音不能装好就开始）', readDirectorPref() === false)
+  writeDirectorPref(true)
+  check('打开后写进 localStorage', storage.get('dsh-bili-live.director') === '1')
+  check('再读仍是开', readDirectorPref() === true)
+  writeDirectorPref(false)
+  check('关掉后写 0 且读回 false', storage.get('dsh-bili-live.director') === '0' && readDirectorPref() === false)
+  storage.set('dsh-bili-live.director', 'yes')
+  check('脏值不当成开（只认精确的 1）', readDirectorPref() === false)
+
+  // ── 压低系数：必须是"听得见但不抢戏"那一档 ──
+  check('压低系数在 0.05~0.2 之间（不归零，也不糊成一片）',
+    DUCK_LEVEL > 0.05 && DUCK_LEVEL < 0.2, String(DUCK_LEVEL))
+  check('导播轮询 5 秒（比 5 秒热度窗口略长，不重复读同一份）', DIRECTOR_POLL_MS === 5000)
+
+  // ── 录制：不支持时必须能优雅退场 ──
+  check('本机无 MediaRecorder 时挑不到 mime（按钮据此隐藏）', pickRecorderMime() === '')
+  check('mime 候选里有 webm 兜底（跨平台基线）',
+    mod.__test__.RECORDER_MIMES.some((m) => m.startsWith('video/webm')))
+  check('时长格式化 mm:ss', formatDuration(0) === '00:00' && formatDuration(65000) === '01:05')
+  check('时长不为负数', formatDuration(-5) === '00:00')
+  const name = recordingFileName('测试 房间/a:b', 'mp4')
+  check('文件名去掉非法字符', !/[\\/:*?"<>|]/.test(name.replace(/\.mp4$/, '')), name)
+  check('文件名带扩展名与时间戳', /\.mp4$/.test(name) && /-\d{8}-\d{4}\.mp4$/.test(name), name)
+
+  // ── 静态契约：这几条一旦回退，功能就静默失效 ──
+  // 注释里提到 ffmpeg 是**对比说明**（"我们不需要它"），不是依赖；
+  // 真正要钉的是"没有可执行地调用它"——spawn / exec / require 都算。
+  check('采集走浏览器原生 captureStream（没有可执行地调用 ffmpeg）',
+    /captureStream/.test(source) &&
+    !/(spawn|execFile|execSync|require)\([^)]*ffmpeg/i.test(source) &&
+    !/ffmpeg["']\s*\)/.test(source))
+  check('录制用 MediaRecorder 且按秒切片', /new window\.MediaRecorder/.test(source) && /recorder\.start\(1000\)/.test(source))
+  check('录制前检查 readyState（没画面录出来是 0 字节）', /readyState < 2/.test(source))
+  check('录完释放轨道（否则编码器常驻）', /\.getTracks\(\)\)[\s\S]{0,120}track\.stop\(\)/.test(source))
+  check('画中画走系统 API 而不是假浮窗',
+    /requestPictureInPicture/.test(source) && /exitPictureInPicture/.test(source))
+  check('没有画中画能力时按钮不出现', /requestPictureInPicture\) === 'function'/.test(source))
+  check('导播切换前避让正在录制的那一路', /isRecordingCell\(target\.id\)/.test(source))
+  check('手动调过音量的格子不再被导播压', /cell\.manualVolume/.test(source))
+  check('导播切换时其余路乘系数而不是跳到 0', /player\.volume \* DUCK_LEVEL/.test(source))
+  check('压低期间不把系数后的值当成用户音量（按写入值比对，不靠定时器）',
+    /player\.lastApplied/.test(source) &&
+    /Math\.abs\(video\.volume - player\.lastApplied\) < 0\.001/.test(source) &&
+    !/player\.ducking/.test(source))
+  check('用户点格子 = 手动接管（90 秒）', /manualUntil\.current = Date\.now\(\) \+ 90000/.test(source))
+  check('面板不可见时不同步（与弹幕同一纪律）',
+    /if \(!visible\) return \(\) => \{\}[\s\S]{0,400}visibilityState === 'hidden'/.test(source))
+  check('导播只在多路时出现（单路没有"该听谁"）', /cells\.length > 1 && h\('button'/.test(source))
+}
+
 console.log('M5.1：顶部栏入口 / 在播头像（纯函数 + 静态契约）')
 {
   const {
@@ -925,7 +985,7 @@ console.log('可发布状态：包元数据 / 名称一致性 / 文档资源（�
   // files 只影响 npm pack / 索引安装；本地目录安装是链接，永远能看到全部文件，
   // 所以"本地能跑"证明不了"打包后能跑" —— 这条断言就是那个差值。
   const files = Array.isArray(PKG.files) ? PKG.files : []
-  for (const required of ['index.js', 'client.js', 'bili.js', 'danmaku.js',
+  for (const required of ['index.js', 'client.js', 'bili.js', 'danmaku.js', 'director.js',
     'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'assets', 'docs']) {
     check('files 包含 ' + required, files.includes(required))
   }
@@ -966,7 +1026,7 @@ console.log('可发布状态：包元数据 / 名称一致性 / 文档资源（�
     existsSync(join(HERE, '..', 'icon.svg')) &&
     readFileSync(join(HERE, '..', 'icon.svg')).length < 256 * 1024)
 
-  // ── 不含虚假承诺：agent 摘要能力属于未实现的 M6，绝不能出现在元数据里 ──
+  // ── 不含虚假承诺：agent 摘要能力绝不能出现在元数据里 ──
   const metaText = [detail.meta.description, zhLocale.meta.description,
     PKG.description, readFileSync(join(HERE, '..', 'README.md'), 'utf8')].join('\n')
   check('元数据不承诺未实现的 agent 摘要能力',

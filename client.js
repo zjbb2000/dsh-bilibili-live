@@ -262,6 +262,18 @@ window.__ModuleLoader__.load({
         font: '13px/1 system-ui, -apple-system, sans-serif',
         pointerEvents: 'auto',
       },
+      /**
+       * 画面左下角的小按钮（画中画 / 录制）。
+       * 和画质按钮同一套视觉语言：半透明黑底、细白边、11px —— 压在画面上不抢戏。
+       */
+      cellMiniBtn: {
+        height: 22, minWidth: 22, boxSizing: 'border-box',
+        padding: '0 6px', borderRadius: 999, cursor: 'pointer',
+        border: '1px solid rgba(255,255,255,.35)',
+        background: 'rgba(0,0,0,.62)', color: '#fff',
+        font: '11px/1 system-ui, -apple-system, sans-serif',
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+      },
       /** 面板打开时按钮变成「收起」态：更醒目，且始终浮在面板之上。 */
       cellMenuBtnOpen: {
         position: 'absolute', top: 4, right: 4, zIndex: 6,
@@ -358,6 +370,127 @@ window.__ModuleLoader__.load({
         throw e
       })
       return hlsLoading
+    }
+
+    // ─────────────── M6：导播台 / 出圈 / 录制（模块级，所有路共享） ───────────────
+    /**
+     * 导播开关的持久化键。
+     *
+     * 缺省**关**。这条很关键：自动切焦点是会打断人的行为，
+     * 不能第一次装好就擅自开始动 —— 用户得先知道有这回事，
+     * 再决定要不要交给它。
+     */
+    const DIRECTOR_KEY = 'dsh-bili-live.director'
+
+    function readDirectorPref() {
+      const s = store()
+      return s !== null && s.getItem(DIRECTOR_KEY) === '1'
+    }
+
+    function writeDirectorPref(value) {
+      const s = store()
+      if (s !== null) s.setItem(DIRECTOR_KEY, value ? '1' : '0')
+    }
+
+    /**
+     * 非焦点的音量系数。
+     *
+     * 0.12 而不是 0，也不是 multiview 的 0.2：
+     *   - 不归零：用户还得能听见"另一路突然炸了"，否则导播切错了他察觉不到；
+     *   - 比 0.2 更低：9 路同开时 8 路各 0.2 叠起来仍然是一片糊，
+     *     而 0.12 的叠加在等响感知上大致相当于一路的 0.35，能分辨出"有人在说话"
+     *     而听不清内容 —— 这正是"余光"该有的量。
+     */
+    const DUCK_LEVEL = 0.12
+
+    /** 导播轮询间隔。比弹幕计数窗口（5 秒）略长，避免读到同一份数据两次。 */
+    const DIRECTOR_POLL_MS = 5000
+
+    /**
+     * 挑一个本机能录的容器。
+     *
+     * 优先 MP4：Safari / 新版 Chromium 都支持，导出的文件可以直接拖进剪辑软件。
+     * WebM 是跨平台基线（Chromium / Electron 一直支持）。
+     * 不支持 MediaRecorder 时返回空串 —— 调用方据此把按钮整个隐藏，
+     * 而不是让用户点一下才发现"这台机器录不了"。
+     */
+    const RECORDER_MIMES = [
+      'video/mp4;codecs=avc1.42E01E',
+      'video/mp4',
+      'video/webm;codecs=vp9',
+      'video/webm;codecs=vp8',
+      'video/webm',
+    ]
+    let recorderMimeCache
+    function pickRecorderMime() {
+      if (recorderMimeCache !== undefined) return recorderMimeCache
+      recorderMimeCache = ''
+      if (typeof window.MediaRecorder !== 'function') return recorderMimeCache
+      const canType = typeof window.MediaRecorder.isTypeSupported === 'function'
+      for (const mime of RECORDER_MIMES) {
+        if (!canType || window.MediaRecorder.isTypeSupported(mime)) {
+          recorderMimeCache = mime
+          break
+        }
+      }
+      return recorderMimeCache
+    }
+
+    /** 录制时长文案（mm:ss）。 */
+    function formatDuration(ms) {
+      const total = Math.max(0, Math.floor(ms / 1000))
+      const mm = String(Math.floor(total / 60)).padStart(2, '0')
+      const ss = String(total % 60).padStart(2, '0')
+      return mm + ':' + ss
+    }
+
+    /**
+     * 从 `<video>` 抓一条可录的流。
+     *
+     * `captureStream()` 是浏览器的原生能力，**不需要 ffmpeg**——这也是
+     * 本插件与"专业录制插件"的分工所在：它们录得全（断流续录、多格式、烧字幕），
+     * 我们只负责"我现在看到的这一段，顺手存下来"，代价必须是零依赖、一键。
+     *
+     * 注意 `captureStream()` 在 MSE（hls.js）下可用，但**必须已经有画面**：
+     * 视频还没 readyState 时拿到的是无轨道的流，录出来是 0 字节。
+     */
+    function captureVideoStream(video) {
+      if (!video) return null
+      const fn = video.captureStream || video.mozCaptureStream
+      if (typeof fn !== 'function') return null
+      try {
+        const stream = fn.call(video)
+        if (!stream || stream.getVideoTracks().length === 0) return null
+        return stream
+      } catch {
+        return null
+      }
+    }
+
+    /** 文件名：房间名 + 时间，去掉文件系统不接受的字符。 */
+    function recordingFileName(label, ext) {
+      const safe = String(label || 'bili-live').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60)
+      const now = new Date()
+      const stamp = now.getFullYear()
+        + String(now.getMonth() + 1).padStart(2, '0')
+        + String(now.getDate()).padStart(2, '0')
+        + '-' + String(now.getHours()).padStart(2, '0')
+        + String(now.getMinutes()).padStart(2, '0')
+      return safe + '-' + stamp + '.' + ext
+    }
+
+    /** 触发一次浏览器下载。没有 File System Access 时不强求"另存为"。 */
+    function downloadBlob(blob, name) {
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = name
+      a.rel = 'noopener'
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      // 立刻 revoke 会让某些浏览器来不及取数据，给 10 秒余量
+      setTimeout(() => { try { URL.revokeObjectURL(url) } catch { /* 忽略 */ } }, 10000)
     }
 
     // ─────────────── 弹幕：常量与纯函数（所有路共享） ───────────────
@@ -501,6 +634,7 @@ window.__ModuleLoader__.load({
         video: null,
         hls: null,
         roomId: '',
+        status: 'idle',      // 最近一次 emit 的状态（只给面板同步读，渲染仍读 React state）
         room: null,          // /room 的结果（标题、开播状态）
         mode: 'live',        // M5: live | rotation | offline | replay
         stream: null,        // 当前已取到的流信息
@@ -515,10 +649,23 @@ window.__ModuleLoader__.load({
         volume: 0.8,
         /** 静音前的音量，取消静音时恢复（面板里的 🔊 按钮用） */
         lastVolume: 0.8,
+        /**
+         * 最近一次**由代码**写进 `<video>.volume` 的值。
+         *
+         * `volumechange` 是异步派发的，唯一可靠的判据是"这个值是不是我刚写的"。
+         * 没有它，导播压到 0.096 会被当成用户把音量调成了 0.096，
+         * 于是永久改小、关掉跟播也回不去。
+         */
+        lastApplied: -1,
         notes: [],
         subscribers: new Set(),
 
         emit(patch) {
+          // 记一份 play 状态在 player 上：面板同步要把"这一路现在什么样"报给 Host，
+          // 而那个轮询跑在 React 之外（闭包里读不到 ui state）。
+          // 只记 status / mode 这两个纯标量，别把它变成第二份真相 —— 渲染仍读 state。
+          if (patch && typeof patch.status === 'string') this.status = patch.status
+          if (patch && typeof patch.mode === 'string') this.mode = patch.mode
           for (const fn of this.subscribers) fn(patch)
         },
         subscribe(fn) {
@@ -1395,7 +1542,7 @@ window.__ModuleLoader__.load({
     const COMPACT_W = 260   // 格子宽小于这个值 → 紧凑模式
     const COMPACT_H = 200   // 或高小于这个值
 
-    function ChannelCell({ cell, visible, active, onActivate, onClose, login, onSendDanmaku, codec, onCodec, hevcOff }) {
+    function ChannelCell({ cell, visible, active, onActivate, onClose, login, onSendDanmaku, codec, onCodec, hevcOff, ducked, onRecordingChange }) {
       const { channel, dm } = cell
       const { player } = channel
       const { danmaku } = dm
@@ -1414,6 +1561,15 @@ window.__ModuleLoader__.load({
       const [compact, setCompact] = React.useState(false)
       /** 紧凑模式下「⋯」点开的面板 */
       const [panelOpen, setPanelOpen] = React.useState(false)
+      /**
+       * 这一路的录制状态（M6）。
+       *
+       * 录制是**每路各自**的：录哪一路是用户此刻的决定，不该是全局开关。
+       * `recorderRef` 存真正的 MediaRecorder 实例（不参与渲染），
+       * state 只留展示需要的三样东西。
+       */
+      const recorderRef = React.useRef(null)
+      const [rec, setRec] = React.useState({ on: false, startedAt: 0, elapsed: 0, error: '', name: '' })
       /**
        * 画面悬停（用户 2026-12-03：信息条移到画面顶部黑色区域，
        * 鼠标悬停播放器时才出现，其他时候隐藏 —— 否则会挡住原生控制条的
@@ -1454,9 +1610,18 @@ window.__ModuleLoader__.load({
         const onStalled = () => { if (!player.suppressEvents) player.emit({ status: 'buffering' }) }
         const onPause = () => { if (!player.suppressEvents) player.emit({ status: 'paused' }) }
         const onVolumeChange = () => {
+          if (!video) return
+          // ★ M6：导播压音量时，`<video>.volume` 是"用户音量 × 系数"。
+          //   绝不能把它当成用户的新音量写回 player —— 一次跟播就会把这个人
+          //   的真实音量永久改小，而且关掉跟播也恢复不回来。
+          //
+          //   判据用「这个值是不是我们自己刚写上去的」（lastApplied），
+          //   而不是用一个时间标志位：volumechange 是**异步**派发的，
+          //   任何基于 setTimeout 的窗口都在赌时序。比对写入值则是确定的。
+          if (Math.abs(video.volume - player.lastApplied) < 0.001) return
           // 用户在原生控制条上拖了音量 → 记回这一路的 player，
           // 否则下次 play() 重新 attach 时会把旧值写回去，把用户的调整吞掉
-          if (video && Math.abs(video.volume - player.volume) > 0.001) {
+          if (Math.abs(video.volume - player.volume) > 0.001) {
             player.volume = video.volume
             player.emit({ volume: video.volume })
           }
@@ -1479,6 +1644,12 @@ window.__ModuleLoader__.load({
           }
           dm.disconnectDanmaku()
           dm.detachDanmaku()
+          // 卸载时把录制收尾，否则 MediaRecorder 会挂在一个已经没有画面的 video 上，
+          // 既不产出也不释放（用户关掉一路后 CPU 一直有个编码器在转）
+          if (recorderRef.current) {
+            try { recorderRef.current.stop() } catch { /* 忽略 */ }
+            recorderRef.current = null
+          }
           channel.stopPlayback()
           player.video = null
         }
@@ -1565,7 +1736,151 @@ window.__ModuleLoader__.load({
         return () => { alive = false }
       }, [cell.pendingPlay])
 
+      /**
+       * 开始录这一路。
+       *
+       * 三条取舍：
+       *   1. **只用浏览器原生能力**（captureStream + MediaRecorder），不引 ffmpeg、
+       *      不写 .part、不做断流续录 —— 那是专业录制插件的地盘，我们的价值是
+       *      "看到值得留的一段，两下就存下来"。
+       *   2. **必须已经有画面**：MSE 还没起来时 captureStream 给的是空轨道，
+       *      录出来是 0 字节文件。这里先拦一道，明确告诉用户"先让它播起来"。
+       *   3. 录制期间**不跟着导播切焦点**：用户正在录这一路，把它静音或切走
+       *      等于毁掉这段素材。这条由父级的导播在 commit 前检查。
+       */
+      function onStartRecord() {
+        if (recorderRef.current) return
+        const video = player.video
+        if (!video || video.readyState < 2) {
+          setRec({ on: false, startedAt: 0, elapsed: 0, error: '画面还没出来，先等它播起来再录', name: '' })
+          return
+        }
+        const mime = pickRecorderMime()
+        if (!mime) {
+          setRec({ on: false, startedAt: 0, elapsed: 0, error: '这台机器的浏览器不支持录制（MediaRecorder 不可用）', name: '' })
+          return
+        }
+        const stream = captureVideoStream(video)
+        if (!stream) {
+          setRec({ on: false, startedAt: 0, elapsed: 0, error: '这一路取不到可录的画面流（浏览器未实现 captureStream）', name: '' })
+          return
+        }
+        let recorder
+        try {
+          recorder = new window.MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4000000 })
+        } catch (e) {
+          setRec({ on: false, startedAt: 0, elapsed: 0, error: '录制器创建失败：' + String((e && e.message) || e), name: '' })
+          return
+        }
+        const chunks = []
+        recorder.ondataavailable = (event) => {
+          if (event && event.data && event.data.size > 0) chunks.push(event.data)
+        }
+        recorder.onstop = () => {
+          recorderRef.current = null
+          // 一段都没拿到 = 录了个空文件，别往用户硬盘里丢 0 字节
+          if (chunks.length === 0) {
+            setRec({ on: false, startedAt: 0, elapsed: 0, error: '没有录到任何内容（画面可能一直没解码）', name: '' })
+            return
+          }
+          const ext = mime.startsWith('video/mp4') ? 'mp4' : 'webm'
+          const name = recordingFileName((ui.room && ui.room.title) || player.roomId, ext)
+          try {
+            downloadBlob(new Blob(chunks, { type: mime.split(';')[0] }), name)
+            setRec({ on: false, startedAt: 0, elapsed: 0, error: '', name })
+          } catch (e) {
+            setRec({ on: false, startedAt: 0, elapsed: 0, error: '保存失败：' + String((e && e.message) || e), name: '' })
+          }
+          // 录完把这一路的流轨道关掉，否则 Chromium 会一直保留编码器
+          for (const track of stream.getTracks()) {
+            try { track.stop() } catch { /* 忽略 */ }
+          }
+        }
+        recorderRef.current = recorder
+        recorder.start(1000)
+        setRec({ on: true, startedAt: Date.now(), elapsed: 0, error: '', name: '' })
+      }
+
+      function onStopRecord() {
+        const recorder = recorderRef.current
+        if (!recorder) return
+        try { recorder.stop() } catch (e) {
+          setRec((prev) => ({ ...prev, error: '停止录制失败：' + String((e && e.message) || e) }))
+        }
+      }
+
+      /**
+       * 应用导播的音量决定（M6）。
+       *
+       * 规则只有两条，故意保持简单：
+       *   - 被压的那一路 → `player.volume * DUCK_LEVEL`，**不归零**；
+       *   - 其余路 → 恢复用户自己的音量。
+       * 手动拖过音量的格子（`cell.manualVolume`）一律不碰 —— 用户的动作优先于算法。
+       *
+       * 依赖里放的是 `ducked` 的布尔值而不是 `volume`：每路音量本来就由 `<video>`
+       * 自己管，这里只负责"要不要乘那个系数"，不参与音量数值的存储。
+       */
+      React.useEffect(() => {
+        const video = player.video
+        if (!video) return
+        // 用户手动拖过音量，就再也不压这一路 —— 手动接管优先于算法。
+        if (cell.manualVolume && ducked) return
+        const target = Math.min(1, Math.max(0, ducked ? player.volume * DUCK_LEVEL : player.volume))
+        if (Math.abs(video.volume - target) <= 0.001) return
+        // 先记账再写：volumechange 是异步派发的，写入值必须在那之前就记好，
+        // 否则回写逻辑会把我们压过的值当成用户的新音量。
+        player.lastApplied = target
+        try { video.volume = target } catch { /* 忽略 */ }
+      }, [ducked, player, cell])
+
+      // 录制计时：只在录制时跑，停了就清（不要把定时器留成常驻开销）
+      React.useEffect(() => {
+        if (!rec.on) return () => {}
+        const timer = setInterval(() => {
+          setRec((prev) => (prev.on ? { ...prev, elapsed: Date.now() - prev.startedAt } : prev))
+        }, 1000)
+        return () => clearInterval(timer)
+      }, [rec.on])
+
+      /** 把"这一路在录"告诉容器：导播换焦点前要避让它。 */
+      React.useEffect(() => {
+        if (typeof onRecordingChange === 'function') onRecordingChange(cell.id, rec.on)
+      }, [rec.on, cell.id])
+
+      /**
+       * 弹出系统级画中画（M6）。
+       *
+       * 与"面板里塞一个悬浮 div"的本质区别：PiP 是**浏览器的窗口**，
+       * 切到别的应用、把 DSH 最小化，它也照样在看。这正是
+       * 「边写代码边挂一路直播」这个场景真正需要的东西 ——
+       * 而 wallpeper / 小窗类插件只能留在 DSH 页面里。
+       *
+       * 平台约束写明白：Safari 与新版 Chromium 有；Firefox 只有画中画不认 API。
+       * 没有就不显示按钮，而不是点了报错。
+       */
+      function onTogglePip() {
+        const video = player.video
+        if (!video) return
+        try {
+          if (document.pictureInPictureElement === video) {
+            void document.exitPictureInPicture()
+            return
+          }
+          const request = video.requestPictureInPicture
+          if (typeof request !== 'function') {
+            setRec((prev) => ({ ...prev, error: '这个浏览器不支持画中画' }))
+            return
+          }
+          void request.call(video).catch((e) => {
+            setRec((prev) => ({ ...prev, error: '画中画失败：' + String((e && e.message) || e) }))
+          })
+        } catch (e) {
+          setRec((prev) => ({ ...prev, error: '画中画失败：' + String((e && e.message) || e) }))
+        }
+      }
+
       function onStop() {
+        if (recorderRef.current) onStopRecord()
         dm.disconnectDanmaku()
         danmaku.clear()
         channel.stopPlayback()
@@ -1605,7 +1920,13 @@ window.__ModuleLoader__.load({
       function onVolume(value) {
         const next = Math.min(1, Math.max(0, Number(value)))
         player.volume = next
+        // 手动拖过音量 = 用户自己接管了这一路，导播不再压它。
+        // （否则用户每次调完音量，下一轮导播又把值改回去 —— 那是最招人烦的一种"聪明"）
+        cell.manualVolume = true
         if (player.video) player.video.volume = next
+        // 被导播压着的路：基础音量照记，实际输出乘系数 ——
+        // 两者分开存，取消跟播时才能立刻恢复用户自己设的那个值。
+        if (ducked && player.video) player.video.volume = Math.min(1, next * DUCK_LEVEL)
         player.emit({ volume: next })
       }
 
@@ -1763,6 +2084,51 @@ window.__ModuleLoader__.load({
 
           // 悬停时顶部信息条已经写了完整状态，左上角的小 chip 就收起来，避免叠字
           !compact && showChip && !hovered && h('div', { style: S.chip }, statusText),
+
+          /**
+           * ── M6：出圈与录制（画面左下角一排小按钮）──
+           *
+           * 位置选左下、底边抬 44px：`<video controls>` 的控制条约占底部 40px，
+           * 这一排正好贴在它上方，既不挡原生按钮，也不挡右上角的画质/弹幕开关。
+           * 只在**已经有画面**时出现（status 为 playing/buffering/paused），
+           * 取流中或未开播时没有可录的东西，摆在那里只会让人白点一下。
+           */
+          !compact && playing && h('div', {
+            style: {
+              position: 'absolute', left: 8, bottom: 44, zIndex: 3,
+              display: 'flex', alignItems: 'center', gap: 4,
+              pointerEvents: 'auto',
+            },
+            onClick: (e) => e.stopPropagation(),
+          },
+            typeof document !== 'undefined' && document.pictureInPictureEnabled !== false
+              && typeof (player.video && player.video.requestPictureInPicture) === 'function'
+              ? h('button', {
+                  style: S.cellMiniBtn,
+                  onClick: onTogglePip,
+                  title: '把这一路弹到系统画中画窗口（切到别的应用也继续看）',
+                  'aria-label': '画中画',
+                }, '⧉')
+              : null,
+            pickRecorderMime()
+              ? h('button', {
+                  style: rec.on
+                    ? { ...S.cellMiniBtn, background: 'rgba(190,30,40,.9)', color: '#fff', borderColor: 'rgba(255,255,255,.6)' }
+                    : S.cellMiniBtn,
+                  onClick: rec.on ? onStopRecord : onStartRecord,
+                  title: rec.on ? '停止录制并保存' : '录下这一路（浏览器原生，直接存成本地文件）',
+                  'aria-label': rec.on ? '停止录制' : '开始录制',
+                }, rec.on ? '■ ' + formatDuration(rec.elapsed) : '●')
+              : null,
+          ),
+          !compact && rec.error && h('div', {
+            style: {
+              position: 'absolute', left: 8, bottom: 68, zIndex: 4,
+              maxWidth: '70%', padding: '2px 6px', borderRadius: 3,
+              background: 'rgba(0,0,0,.72)', color: '#ffb4b4', fontSize: 10, lineHeight: 1.35,
+            },
+            role: 'alert',
+          }, rec.error),
 
           // 阻塞态遮罩（取流中 / 出错 / 未开播）
           blocking && h('div', { style: S.overlay },
@@ -1980,6 +2346,24 @@ window.__ModuleLoader__.load({
                 )
               : h('div', { style: { color: 'rgba(255,255,255,.5)', fontSize: 9 } }, '登录后可发弹幕'),
             dmSendError && h('div', { style: { color: '#ffb4b4', fontSize: 9, lineHeight: 1.3 } }, dmSendError),
+
+            // 出圈 / 录制（紧凑模式里同样要给：9 路时这才是最常用的两个动作）
+            h('div', { style: { display: 'flex', gap: 3 } },
+              h('button', {
+                style: { ...S.btn, flex: '1 1 0', height: 20, padding: '0 4px', fontSize: 10 },
+                onClick: (e) => { e.stopPropagation(); onTogglePip() },
+                disabled: !(player.video && typeof player.video.requestPictureInPicture === 'function'),
+              }, '画中画'),
+              pickRecorderMime()
+                ? h('button', {
+                    style: rec.on
+                      ? { ...S.btn, flex: '1 1 0', height: 20, padding: '0 4px', fontSize: 10, borderColor: 'var(--dsw-alias-state-error-primary)', color: 'var(--dsw-alias-state-error-primary)' }
+                      : { ...S.btn, flex: '1 1 0', height: 20, padding: '0 4px', fontSize: 10 },
+                    onClick: (e) => { e.stopPropagation(); if (rec.on) onStopRecord(); else onStartRecord() },
+                  }, rec.on ? '■ ' + formatDuration(rec.elapsed) : '● 录制')
+                : h('span', { style: { flex: '1 1 0', fontSize: 9, color: 'rgba(255,255,255,.45)' } }, '不支持录制'),
+            ),
+            rec.error && h('div', { style: { color: '#ffb4b4', fontSize: 9, lineHeight: 1.3 } }, rec.error),
           ),
         ),
       )
@@ -2761,6 +3145,142 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // ─────────────────────────── M6 · 导播台 ───────────────────────────
+      //
+      // 一句话：**9 路同开时，真正该出声的只有一路；哪一路该出声，是会变的。**
+      //
+      // 它解决的不是"多路怎么看"（宫格已经解决了），而是"多路怎么听"：
+      // 手动调音量在做一件 24 小时持续的活，而热度本身就在告诉你答案。
+      //
+      // 与 multiview 的焦点闪避是**两种东西**：
+      //   那边 —— 焦点由用户点，其余路音量降到 20%；用户不动，声音就不动。
+      //   这边 —— 焦点由弹幕热度自己移动，且带迟滞、冷却、预热、手动接管四条闸。
+      // 用户点一下任意格子 = 接管，导播当轮放弃（见 onActivate 包装）。
+      const [directorOn, setDirectorOn] = React.useState(() => readDirectorPref())
+      /**
+       * 被压低的那几路（存**房间号**而不是格 id）。
+       *
+       * 用房间号做键的理由：同一个主播可能被删掉又重开，格 id 会变，
+       * 而"这一路的声音该不该压"跟房间走更稳。房间里所有格子共享同一条上游，
+       * 也就共享同一个"该不该压"的答案。
+       */
+      const [duckedRooms, setDuckedRooms] = React.useState([])
+      const [directorNote, setDirectorNote] = React.useState('')
+      /** 用户手动接管到什么时候（毫秒时间戳）。接管期内导播只报不切。 */
+      const manualUntil = React.useRef(0)
+      /** 录制中的格子 id 集合：导播切之前要查"那一路是不是正在录"。 */
+      const recordingCells = React.useRef(new Set())
+      /** 两个 ref 让轮询闭包读到最新值，而不必把整个 effect 重挂。 */
+      const directorOnRef = React.useRef(directorOn)
+      directorOnRef.current = directorOn
+      const activeIdRef = React.useRef(activeId)
+      activeIdRef.current = activeId
+
+      function setCellRecording(id, on) {
+        if (on) recordingCells.current.add(id)
+        else recordingCells.current.delete(id)
+      }
+      function isRecordingCell(id) { return recordingCells.current.has(id) }
+
+      /**
+       * 面板同步：上报"此刻有什么"，取走"模型要我做什么"。
+       *
+       * 一个循环干三件事，因为它们本来就要一起发生：
+       *   1. 上报格子表（Host 才知道用户在听哪一路，模型工具才有数据）；
+       *   2. 拿导播决定（Host 侧算的，前端只执行 —— 算法只写一处）；
+       *   3. 取走模型排队的指令（换焦点）。
+       * 每 5 秒一次，页面不可见就停（与弹幕同一纪律，§6.3 第 7 条）。
+       */
+      React.useEffect(() => {
+        if (!visible) return () => {}
+        let alive = true
+        const tick = async () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+          const s = cellsRef.current
+          const report = s.list.map((c) => ({
+            id: c.id,
+            roomId: String((c.channel.player && c.channel.player.roomId) || ''),
+            label: String((c.channel.player && c.channel.player.room && c.channel.player.room.title) || ''),
+            mode: String((c.channel.player && c.channel.player.mode) || 'live'),
+            status: String((c.channel.player && c.channel.player.status) || ''),
+          }))
+          const r = await apiGet('/panel/sync', {
+            cells: JSON.stringify(report),
+            cols: String(cols),
+            active: String(activeIdRef.current || ''),
+            // Host 只在跟播真的开着时才把这次决定记为"已切过"（冷却起算）。
+            // 关着的时候返回的 cut 只是一句建议，不该吃掉换台额度。
+            director: directorOnRef.current ? '1' : '0',
+          }).catch(() => null)
+          if (!alive || !r || !r.ok) return
+
+          // ③ 先执行指令（模型/用户意图优先于自动决定）
+          for (const cmd of r.commands || []) {
+            if (cmd && cmd.kind === 'focus' && cmd.roomId) {
+              const target = cellsRef.current.list.find((c) =>
+                String((c.channel.player && c.channel.player.roomId) || '') === String(cmd.roomId))
+              if (target) {
+                setActiveId(target.id)
+                setDirectorNote('已按指令切到 ' + (target.channel.player.room && target.channel.player.room.title || cmd.roomId))
+              }
+            }
+          }
+
+          const decision = r.decision || null
+          if (!decision) return
+          setDirectorNote(decision.reason || '')
+
+          // ② 只在导播打开、且用户没在手动接管时才真的动手
+          if (!directorOnRef.current) return
+          if (Date.now() < manualUntil.current) return
+          if (!decision.cutTo || decision.action !== 'cut') {
+            setDuckedRooms((prev) => (prev.length === 0 ? prev : []))
+            return
+          }
+          // 正在录制的格子不切：用户录这一路，把它静音等于毁掉素材
+          const target = cellsRef.current.list.find((c) =>
+            String((c.channel.player && c.channel.player.roomId) || '') === String(decision.cutTo))
+          if (!target) return
+          if (isRecordingCell(target.id)) return
+          setActiveId(target.id)
+          // 压的是"除它之外的所有路"，不是"除当前焦点之外" ——
+          // 焦点和声音是两件事：用户可能把某一路放大了看，但声音仍跟着导播。
+          setDuckedRooms(cellsRef.current.list
+            .map((c) => String((c.channel.player && c.channel.player.roomId) || ''))
+            .filter((roomId) => roomId && roomId !== String(decision.cutTo)))
+        }
+        void tick()
+        const timer = setInterval(() => { void tick() }, DIRECTOR_POLL_MS)
+        return () => { alive = false; clearInterval(timer) }
+      }, [visible, cols])
+
+      /**
+       * 用户点格子 = 接管。
+       *
+       * 接管窗口 90 秒：够他看到"我想听的是这个"，而不用每次导播想切时
+       * 都跟它抢鼠标。窗口过了它自己会重新开始工作 —— 不需要用户去关开关。
+       */
+      function activateCell(id, roomIdHint) {
+        setActiveId(id)
+        manualUntil.current = Date.now() + 90000
+        // 手动接管 = 这一路出声、其余全压。用户点谁就是想让谁说话。
+        if (roomIdHint) {
+          setDuckedRooms(cellsRef.current.list
+            .map((c) => String((c.channel.player && c.channel.player.roomId) || ''))
+            .filter((roomId) => roomId && roomId !== String(roomIdHint)))
+        }
+      }
+
+      function toggleDirector() {
+        const next = !directorOn
+        setDirectorOn(next)
+        writeDirectorPref(next)
+        if (!next) setDuckedRooms([])
+        // 打开时不要立刻切 —— 先让用户看到"它说现在该听哪一路"，
+        // 由他决定是否点「就听它」。自动开第一枪是这类功能最掉信任的一步。
+        setDirectorNote(next ? '已启用：先观察几轮，把该听的那一路标出来' : '已停用，所有路恢复你自己的音量')
+      }
+
       const m = gridMetrics(cells.length, cols)
       // 只有 1 格才是"全尺寸单路"；多格哪怕选「单路」(1 列) 也是竖排宫格，
       // 每格平分高度 —— 否则用户选单路时第二格会消失。
@@ -2805,6 +3325,22 @@ window.__ModuleLoader__.load({
             title: cells.length >= MAX_CELLS ? '最多 9 路' : '再开一路，同时监控',
           }, '+ 新开一路'),
           h('span', { style: S.meta }, cells.length + '/' + MAX_CELLS),
+          /**
+           * 导播台开关（M6）。
+           *
+           * 只在多路时出现 —— 单路没有"该听谁"的问题，摆在那里只是噪音。
+           * 开/关永远看得见（关掉之后必须能开回来，§1.4.1 的同一条教训）。
+           */
+          cells.length > 1 && h('button', {
+            style: directorOn
+              ? { ...S.btn, height: 26, padding: '0 8px', borderColor: 'var(--dsw-alias-brand-primary)', color: 'var(--dsw-alias-brand-primary)' }
+              : { ...S.btn, height: 26, padding: '0 8px' },
+            onClick: (e) => { e.stopPropagation(); toggleDirector() },
+            'aria-pressed': directorOn ? 'true' : 'false',
+            title: directorOn
+              ? '导播台已启用：按弹幕热度把声音跟到最热闹的那一路（点任意格子可手动接管 90 秒）'
+              : '导播台已停用：点一下让它按弹幕热度自动跟播',
+          }, directorOn ? '跟播 开' : '跟播 关'),
           h('span', { style: { flex: '1 1 auto' } }),
           // 编码：统一对所有格子生效
           h('select', {
@@ -2826,6 +3362,22 @@ window.__ModuleLoader__.load({
                 onClick: onLogin,
                 title: '扫码登录后可看原画、发弹幕',
               }, '登录'),
+        ),
+
+        // ── M6：导播台的一句话说明 ──
+        // 只在开启时显示。它存在的理由是"自动切声音"必须可解释：
+        // 用户听到声音换了，得能一眼看到为什么，否则只会以为插件出 bug 了。
+        directorOn && directorNote && h('div', {
+          style: {
+            flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: 6,
+            padding: '2px 6px', borderRadius: 4, fontSize: 10, lineHeight: 1.35,
+            background: 'var(--dsw-alias-bg-layer-2)',
+            color: 'var(--dsw-alias-label-secondary)',
+            border: '1px solid var(--dsw-alias-border-l1)',
+          },
+        },
+          h('span', { style: { flex: '0 0 auto', color: 'var(--dsw-alias-brand-primary)' } }, '导播'),
+          h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: directorNote }, directorNote),
         ),
 
         // ── M5：关注主播下拉栏 ──
@@ -2923,15 +3475,22 @@ window.__ModuleLoader__.load({
                 gap: 6,
               },
         },
-          cells.map((cell) => h(ChannelCell, {
-            key: cell.id, cell, login,
-            visible: visible,
-            active: cell.id === activeId,
-            onActivate: setActiveId,
-            onClose: removeCell,
-            onSendDanmaku: sendDanmaku,
-            codec: codec,
-          })),
+          cells.map((cell) => {
+            const roomId = String((cell.channel.player && cell.channel.player.roomId) || '')
+            return h(ChannelCell, {
+              key: cell.id, cell, login,
+              visible: visible,
+              active: cell.id === activeId,
+              onActivate: () => activateCell(cell.id, roomId),
+              onClose: removeCell,
+              onSendDanmaku: sendDanmaku,
+              codec: codec,
+              // 导播只压"不是焦点、且不是正在录"的那几路：
+              // 焦点路天生该出声，录制路不能被改音量（那是正在写的素材）
+              ducked: Boolean(directorOn && roomId && duckedRooms.includes(roomId)),
+              onRecordingChange: setCellRecording,
+            })
+          }),
         ),
 
         // 空态引导已经放进格子的遮罩里（见 ChannelCell 的 blocking 分支）——
@@ -3213,6 +3772,9 @@ window.__ModuleLoader__.load({
         // M5.1：顶部栏在播头像
         pickLiveEntries, MAX_HEADER_AVATARS, HEADER_POLL_MS, HEADER_SLOT, HEADER_ENTRY_ID,
         takePendingRooms, requestOpenRoom, hoverLiveGroups,
+        // M6：导播台偏好 / 出圈 / 录制的纯函数（自检钉死）
+        readDirectorPref, writeDirectorPref, DUCK_LEVEL, DIRECTOR_POLL_MS,
+        pickRecorderMime, formatDuration, recordingFileName, RECORDER_MIMES,
       },
       apply(ctx) {
         // ── 1. 注册 tab 类型 ──

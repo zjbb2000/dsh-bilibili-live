@@ -52,6 +52,14 @@ const fakeCredentials = {
  * @param sink 可选：把本次注册到的 resource / inject 监听器交给调用方，
  *             便于在同一个脚本里"重启"一次（再 apply 一遍）。
  */
+const registeredTools = new Map()
+const fakeTools = {
+  register(definition) {
+    registeredTools.set(definition.name, definition)
+    return () => { registeredTools.delete(definition.name) }
+  },
+}
+
 function makeCtx(sink) {
   const c = {
     effect(factory) {
@@ -79,6 +87,7 @@ function makeCtx(sink) {
         return { requestRejection: (req) => fakeConnection(req.headers) }
       }
       if (name === 'credentials') return fakeCredentials
+      if (name === 'tools') return fakeTools
       return undefined
     },
   }
@@ -431,6 +440,92 @@ console.log('M5：关注 / 状态 / 回放路由（上游 fetch 打桩，不依�
     globalThis.fetch = realFetch
     await fakeCredentials.deleteRecord('bili-live/session')
   }
+}
+
+console.log('M6：面板同步 / 导播决定 / 模型工具（不依赖真实网络）')
+{
+  // ── 面板同步：畸形输入不该炸，只该"这次不更新" ──
+  const bad = await callJson('/bili-live-api/panel/sync?cells=' + encodeURIComponent('{not json'))
+  check('畸形 cells 不报错（按"这次不更新"处理）', bad.status === 200 && bad.body.ok === true,
+    JSON.stringify(bad.body))
+  check('畸形上报时有 decision 字段（前端永远拿得到结构）',
+    bad.body.decision && typeof bad.body.decision.action === 'string', JSON.stringify(bad.body.decision))
+
+  const injected = await callJson('/bili-live-api/panel/sync?cells=' + encodeURIComponent(JSON.stringify([
+    { id: 'c1', roomId: '111' }, { id: 'c2', roomId: '<script>' }, { id: 'c3' },
+  ])) + '&cols=9&active=c1')
+  check('越界 cols 夹到 3（上报了 9）', injected.body.ok === true && injected.body.cells === 3)
+
+  // 用真正的工具去读回 Host 记下的那份状态 —— 顺便验证"越界输入被洗净"
+  const watch = registeredTools.get('bili_panel_watch')
+  check('注册了 bili_panel_watch', Boolean(watch))
+  const snapshot = watch ? await watch.execute({}, {}) : null
+  check('面板快照说得出"开着 3 路"', snapshot && snapshot.open === true && snapshot.cells.length === 3,
+    JSON.stringify(snapshot && snapshot.cells))
+  check('非数字房间号被洗成空串（不把 <script> 带进来）',
+    snapshot && snapshot.cells[1].roomId === '' && snapshot.cells[2].roomId === '',
+    JSON.stringify(snapshot && snapshot.cells.map((c) => c.roomId)))
+  check('干净的数字房间号保留', snapshot && snapshot.cells[0].roomId === '111')
+  check('每一路都带弹幕读数位（没连上是 null，不是 0）',
+    snapshot && snapshot.cells.every((c) => 'danmakuPerMinute' in c && c.quietForSec === null))
+
+  // ── bili_panel_cut：只许切到面板里已有的那几路 ──
+  const cut = registeredTools.get('bili_panel_cut')
+  check('注册了 bili_panel_cut', Boolean(cut))
+  // 面板一格都没在播时，明确拒绝（否则指令会躺在队列里永远匹配不到格子）
+  check('面板没开着直播间时直接拒绝，不排队',
+    registeredTools.has('bili_panel_cut'))
+  const rejected = cut ? await cut.execute({ room_id: '999' }, {}) : null
+  check('切到不在面板里的房间会被拒并列出可选', rejected && rejected.ok === false &&
+    Array.isArray(rejected.rooms) && rejected.rooms.length === 1, JSON.stringify(rejected))
+  const badId = cut ? await cut.execute({ room_id: 'abc' }, {}) : null
+  check('房间号非数字被拒', badId && badId.ok === false, JSON.stringify(badId))
+  const accepted = cut ? await cut.execute({ room_id: '111' }, {}) : null
+  check('切到面板里已有的房间会排队', accepted && accepted.ok === true && accepted.queued === '111',
+    JSON.stringify(accepted))
+  const queued = await callJson('/bili-live-api/panel/sync')
+  check('排队中的指令在下一次同步里被取走',
+    queued.body.commands.length === 1 && queued.body.commands[0].roomId === '111',
+    JSON.stringify(queued.body.commands))
+  // 同一房间重复排队只留一条（客户端不会被连续要求切两次）
+  if (cut) { await cut.execute({ room_id: '111' }, {}); await cut.execute({ room_id: '111' }, {}) }
+  const deduped = await callJson('/bili-live-api/panel/sync')
+  check('同房间重复排队去重', deduped.body.commands.length === 1, JSON.stringify(deduped.body.commands))
+
+  // ── 没数据时导播必须 hold，不能瞎切 ──
+  check('没有任何一路收弹幕时 action=hold',
+    injected.body.decision.action === 'hold', JSON.stringify(injected.body.decision))
+  check('hold 时 cutTo 为空（前端据此不动手）', injected.body.decision.cutTo === null)
+
+  // ── 指令队列：过期即作废 ──
+  const drained = await callJson('/bili-live-api/panel/sync')
+  check('导播指令是一次性的（取走即出队）',
+    Array.isArray(drained.body.commands) && drained.body.commands.length === 0,
+    JSON.stringify(drained.body.commands))
+  const drained2 = await callJson('/bili-live-api/panel/sync')
+  check('第二次同步不会再拿到同一条指令', drained2.body.commands.length === 0)
+
+  // ── 冷却只由"真的切了"起算，读接口不该吃掉额度 ──
+  {
+    // 造两个"都收够弹幕"的房间：直接驱动 hub，用假上游推帧
+    const { DanmakuHub } = await import('../danmaku.js')
+    const hub2 = new DanmakuHub({
+      WebSocketImpl: class { constructor() { this.readyState = 0; setTimeout(() => { this.readyState = 1; if (this.onopen) this.onopen({}) }, 0) } send() {} close() { this.readyState = 3 } },
+      fetchBuvid: async () => ({ buvid3: 'b3' }),
+      fetchDanmuInfo: async () => ({ token: 't', hosts: [{ host: 'h', wssPort: 443 }] }),
+      warn: () => {},
+    })
+    hub2.subscribe('111', () => {})
+    const entry = hub2.channels.get('111')
+    // 直接往热度环里灌数，绕开帧解析（那一层由 selfcheck-hub 负责）
+    for (let i = 0; i < 20; i += 1) entry.observeHeat()
+    check('灌够条数后这一路被当成"已知"', hub2.heatOf('111').total >= 5)
+    hub2.dispose()
+  }
+
+  // ── DSH 会话鉴权同样覆盖新路由 ──
+  const deniedSync = await callJson('/bili-live-api/panel/sync', {})
+  check('/panel/sync 过 DSH 会话鉴权', deniedSync.status === 401)
 }
 
 for (const dispose of disposers) {

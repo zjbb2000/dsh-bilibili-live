@@ -66,6 +66,25 @@ class RoomChannel {
     this.closed = false
     this.liveState = null
     this.stats = { received: 0, dropped: 0, bytes: 0 }
+    /**
+     * 房间的「热闹度」观测（M6 导播台的输入）。
+     *
+     * 只统计**已经流进本进程**的弹幕，不额外连一条上游：
+     *   - `slots`：最近 60 秒的秒级计数环（槽索引 = 秒 % 60）→ 瞬时热度与趋势；
+     *   - `lastAt`：最后一条**普通弹幕**的时间（礼物/SC 不算「有人在聊」）；
+     *   - `peak`：本次连接见到的最高秒计数，用来把不同体量的房间放同一把尺子上比。
+     *
+     * 为什么放在 Host 而不是前端：多格共享一条上游连接，每个前端各算一遍
+     * 会因为"格子藏起来就停渲染"得到互不一致的答案，而导播台要拿它做比较。
+     */
+    this.heat = {
+      // 60 个槽，每槽记「哪一秒 + 那一秒几条」。用 second % 60 定位，
+      // 读的时候拿槽里的秒回头校验，跨圈的旧数据自动作废 —— 不用逐个清零。
+      slots: Array.from({ length: 60 }, () => ({ second: -1, count: 0 })),
+      lastAt: 0,
+      peak: 0,
+      total: 0,
+    }
   }
 
   /** 广播一个事件给所有订阅者。 */
@@ -231,7 +250,51 @@ class RoomChannel {
       if (!event) continue
       if (event.kind === 'live') this.liveState = true
       if (event.kind === 'preparing') this.liveState = false
+      if (event.kind === 'danmaku') this.observeHeat()
       this.broadcast('danmaku', event)
+    }
+  }
+
+  /** 记一条普通弹幕进热度环（礼物/SC 不代表"有人在聊"，不计入）。 */
+  observeHeat() {
+    const second = Math.floor(Date.now() / 1000)
+    const heat = this.heat
+    const slot = heat.slots[second % heat.slots.length]
+    if (slot.second !== second) {
+      slot.second = second
+      slot.count = 0
+    }
+    slot.count = Math.min(65535, slot.count + 1)
+    heat.lastAt = Date.now()
+    heat.total += 1
+    if (slot.count > heat.peak) heat.peak = slot.count
+  }
+
+  /**
+   * 读当前热度快照。
+   *
+   * `perMinute` 是最近 60 秒的滑动和；`perSecond` 取最近 5 秒均值 ——
+   * 用它做导播排序，才不会被一分钟前的一段爆发拖住。
+   * `idleSec` 是距上一条弹幕的秒数，房间冷场时它比"每分钟几条"更早给出信号。
+   */
+  heatSnapshot() {
+    const second = Math.floor(Date.now() / 1000)
+    const heat = this.heat
+    let perMinute = 0
+    let recent = 0
+    for (const slot of heat.slots) {
+      const age = second - slot.second
+      // 槽里记的秒比"一分钟前"还早，或者根本不是真实秒（-1），一律不算
+      if (slot.second < 0 || age < 0 || age >= heat.slots.length) continue
+      perMinute += slot.count
+      if (age < 5) recent += slot.count
+    }
+    return {
+      perMinute,
+      perSecond: Math.round((recent / 5) * 10) / 10,
+      idleSec: heat.lastAt ? Math.max(0, Math.round((Date.now() - heat.lastAt) / 1000)) : null,
+      peak: heat.peak,
+      total: heat.total,
     }
   }
 
@@ -437,9 +500,22 @@ export class DanmakuHub {
         attempts: entry.attempt,
         received: entry.stats.received,
         bytes: entry.stats.bytes,
+        heat: entry.heatSnapshot(),
       })
     }
     return out
+  }
+
+  /**
+   * 一个房间的热度快照，**没有订阅者时返回 null**。
+   *
+   * 返回 null 而不是 `{perSecond:0}`：导播台要区分"这房间没人说话"和
+   * "这一格根本没收弹幕"，两者的处置完全相反（前者该换台，后者只是还没连上）。
+   */
+  heatOf(roomId) {
+    const entry = this.channels.get(String(roomId))
+    if (!entry || entry.closed) return null
+    return entry.heatSnapshot()
   }
 
   dispose() {

@@ -1,8 +1,8 @@
 {
   "name": "dsh-bilibili-live",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
-  "description": "Bilibili live panel for DeepSeek Harness: dockable live rooms, realtime danmaku, up to 9 channels in one tab grid, and followed-streamers monitoring.",
+  "description": "Bilibili live panel for DeepSeek Harness: dockable live rooms, realtime danmaku, up to 9 channels in one tab grid, followed-streamers monitoring, danmaku-driven audio follow, system picture-in-picture and local recording.",
   "keywords": [
     "dsh",
     "deepseek-harness",
@@ -37,6 +37,7 @@
     "index.js",
     "bili.js",
     "danmaku.js",
+    "director.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

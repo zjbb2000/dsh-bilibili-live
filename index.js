@@ -14,6 +14,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -37,8 +38,24 @@ import {
   resolveReplay,
 } from './bili.js'
 import { DanmakuHub } from './danmaku.js'
+import { decideDirector } from './director.js'
 
-export const name = 'dsh-bili-live'
+/**
+ * 插件自述身份（§6.1 命名对齐）。
+ *
+ * 五处写法必须一致：package.json `name`、cordis.patch.yml 的 `id` 与 `name`、
+ * client.js 的 `__ModuleLoader__.load({ id })`、以及这里的 `name`。
+ *
+ * 曾经这里写的是 `dsh-bili-live` —— 那是本插件早期的包名，现在这个字符串属于
+ * 另外两个插件（`dsh-bili-danmaku-lite` 的 npm 旧包名、`kirako1/dsh-bili-live` 的
+ * patch `name`）。它们和我们的**挂载 id 不同**，可以共存；但四条日志里出现一个
+ * 跟包名对不上的名字，排障时只会误导人。
+ *
+ * 不一起改的：`localStorage` 键（`dsh-bili-live.*`）与凭据键
+ * （`bili-live/session`）。它们不参与任何身份解析，改了只会让已装用户的
+ * 弹幕开关偏好和 B 站登录态静默丢失。
+ */
+export const name = 'dsh-bilibili-live'
 
 /**
  * `webServer` 提供 HTTP 路由，`connection` 提供**鉴权**。
@@ -56,9 +73,30 @@ export const name = 'dsh-bili-live'
  */
 export const inject = ['webServer', 'connection']
 
+/**
+ * 工具注册是**可选**能力：宿主没有 `tools` 服务时插件必须照常跑，
+ * 只是模型看不到这两个工具。所以它不进 inject —— 进 inject 会让整条 fiber
+ * 等一个可能永远不存在的服务，结果是"面板也一起不激活"。
+ */
+const TOOLS_SERVICE = 'tools'
+
 const PREFIX = '/bili-live-api'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const HLS_ASSET_PATH = join(HERE, 'assets', 'hls.min.js')
+
+/**
+ * 版本号从 package.json 读，不在这里再写一遍。
+ *
+ * `/ping` 是排障时唯一"不鉴权、不碰 B 站"的探针，它的版本号必须等于
+ * 用户实际装的那一份 —— 手写常量在每次发版后都会悄悄变成一句谎话。
+ */
+const PLUGIN_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(join(HERE, 'package.json'), 'utf8')).version || 'unknown'
+  } catch {
+    return 'unknown'
+  }
+})()
 
 /** 统一 JSON 响应。 */
 function json(body, status = 200) {
@@ -171,6 +209,68 @@ export async function apply(ctx) {
   // 插件启动时同步一次（重启后从 credentials 恢复登录态）
   void syncHubIdentity()
 
+  /**
+   * ── M6：面板当前状态（"哪几格在看什么"）──
+   *
+   * 客户端每 5 秒随 `/panel/sync` 上报一次，Host 只保留**最新一份**。
+   * 它不是真相来源（真相在浏览器里），只解决一件事：**让模型知道用户此刻
+   * 在看什么**。没有它，模型只能看到"直播间号"这种孤立的数字，答不上
+   * "我现在看的这几个房间哪个最热闹"。
+   *
+   * 刻意只存内存、不落盘：这是"这一秒的用户界面"，重启后本来就该重报一遍；
+   * 落盘反而会让模型读到上一次运行留下的、早已关掉的房间。
+   */
+  let panelState = { cells: [], cols: 1, activeId: '', at: 0 }
+
+  /**
+   * 模型 → 面板 的待执行指令（M6 唯一的"模型改界面"通道）。
+   *
+   * 为什么走队列而不是让工具直接改 DOM：工具跑在 Host，界面在浏览器，
+   * 两者之间本来就只有 HTTP。客户端每次 `/panel/sync` 顺手取走队列，
+   * 相当于把"轮询"和"上报"合成一次往返。
+   *
+   * 每条指令都带 `at`，超过 60 秒的直接丢弃：页面上一条十分钟前的
+   * 「换到第 3 格」突然生效，比不执行更糟。
+   */
+  let panelCommands = []
+
+  /** 客户端上报的格子表；畸形输入返回 null（= 这次不更新，不是"清空"）。 */
+  function parseCells(raw) {
+    if (!raw) return null
+    try {
+      const parsed = JSON.parse(raw)
+      if (!Array.isArray(parsed)) return null
+      return parsed.slice(0, 9).map((cell) => ({
+        id: String((cell && cell.id) || '').slice(0, 16),
+        roomId: /^\d{1,12}$/.test(String((cell && cell.roomId) || '')) ? String(cell.roomId) : '',
+        label: String((cell && cell.label) || '').slice(0, 60),
+        mode: String((cell && cell.mode) || 'live').slice(0, 12),
+        status: String((cell && cell.status) || '').slice(0, 16),
+      }))
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * M6 导播台：判断逻辑全在 `director.js`（纯函数、可离线自检），
+   * 这里只保留它与进程状态交界的那一点点：上次换台的时间。
+   *
+   * 为什么把 lastCutAt 放在这里而不是 director.js 里：它是**运行态**，
+   * 而 director.js 必须是纯的 —— 模型调一次只读工具不该改变导播节奏。
+   */
+  let lastCutAt = 0
+
+  /** 读某房间热度（导播与模型工具共用这一个入口）。 */
+  function heatOf(roomId) {
+    return hub.heatOf(roomId)
+  }
+
+  /** 按当前面板状态算一次决定；`anchor` 可以是格 id 或房间号。 */
+  function directorDecision(cells, anchor) {
+    return decideDirector(cells, { heatOf, anchor, lastCutAt })
+  }
+
   // ── M5：进程内缓存（关注列表 TTL 10min、状态 TTL 60s，force 跳过）──
   const M5_CACHE = {
     following: { at: 0, value: null },
@@ -192,6 +292,161 @@ export async function apply(ctx) {
     table.push({ kind: 'global', name: '__DSH_BILI_LIVE__', value: { prefix: PREFIX } })
   }))
 
+  /** 一次快照：面板里有什么 + 每一路现在多热闹。工具和路由共用。 */
+  function panelSnapshot() {
+    const decision = directorDecision(panelState.cells, panelState.activeId)
+    return {
+      at: panelState.at,
+      // 面板没开过时明确说出来，别让模型以为"0 路在播"
+      open: panelState.cells.length > 0,
+      cols: panelState.cols,
+      activeId: panelState.activeId,
+      cells: panelState.cells.map((cell) => {
+        const heat = hub.heatOf(cell.roomId)
+        return {
+          id: cell.id,
+          roomId: cell.roomId,
+          title: cell.label,
+          mode: cell.mode,
+          status: cell.status,
+          danmakuPerMinute: heat ? heat.perMinute : null,
+          quietForSec: heat ? heat.idleSec : null,
+        }
+      }),
+      suggestion: decision.action === 'cut'
+        ? '现在更值得听的是 ' + decision.cutTo + '：' + decision.reason
+        : decision.reason,
+    }
+  }
+
+  /**
+   * 把一条"换焦点"的指令排进队列，等客户端下一次 `/panel/sync` 取走。
+   *
+   * 为什么是队列而不是直接生效：工具跑在 Host、界面在浏览器，中间只有 HTTP。
+   * 客户端本来就要定期上报状态，顺手取走指令等于零额外往返。
+   */
+  function enqueueCut(args) {
+    const roomId = String((args && args.room_id) || '').trim()
+    if (!/^\d{1,12}$/.test(roomId)) {
+      return { ok: false, error: 'room_id 需要是数字直播间号' }
+    }
+    // 面板没开着（或一格都没在播）时**明确拒绝**。
+    // 不拒绝的话这条指令会一直躺在队列里、被客户端取走又匹配不到任何格子，
+    // 最后表现为"模型说切了、用户什么都没看见" —— 比直接说做不到更糟。
+    const live = panelState.cells.filter((cell) => cell.roomId)
+    if (live.length === 0) {
+      return {
+        ok: false,
+        error: '面板现在没有开着任何直播间，没法切。先让用户打开面板并起播一路。',
+      }
+    }
+    const known = live.some((cell) => cell.roomId === roomId)
+    if (!known) {
+      return {
+        ok: false,
+        error: '这一路不在当前面板里。先确认 room_id，可用 bili_panel_watch 看当前有哪几路。',
+        // 只列真的开着房间的那几格：空格的 roomId 是空串，
+        // 摆进"可选房间"里等于让模型去切一个不存在的房间。
+        rooms: live.map((cell) => ({ roomId: cell.roomId, title: cell.label })),
+      }
+    }
+    // 同一房间重复排队没有意义（客户端会连续两次跳到同一格）
+    panelCommands = panelCommands.filter((cmd) => String(cmd.roomId) !== roomId)
+    panelCommands.push({ kind: 'focus', roomId, at: Date.now() })
+    return {
+      ok: true,
+      queued: roomId,
+      note: '已排队。面板下一次同步（几秒内）就会把焦点切过去；'
+        + '如果面板没开着，这条指令会在 60 秒后作废。',
+    }
+  }
+
+  /**
+   * `bili_panel_watch` —— 读用户眼前的面板。
+   *
+   * 只读，且**不碰网络**：数据全部来自已经流进本进程的弹幕计数。
+   * 这一点写进描述里，因为"看一眼用户在看什么"应该是零成本操作，
+   * 不该让模型觉得每次调用都要花一次 B 站请求。
+   */
+  function panelWatchTool() {
+    return {
+      name: 'bili_panel_watch',
+      description: '看用户此刻在 DSH 的 B 站直播面板里开着哪几路、每一路多热闹。'
+        + '返回每格的房间号、标题、播放状态，以及最近一分钟弹幕条数与冷场秒数。'
+        + '纯本地读数，不请求网络。面板没打开时会明确说没开。',
+      parameters: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => [{
+          type: 'text',
+          text: typeof value === 'string' ? value : JSON.stringify(value, null, 2),
+        }],
+      },
+      async execute() {
+        return panelSnapshot()
+      },
+    }
+  }
+
+  /**
+   * `bili_panel_cut` —— 让面板把焦点切到某一路。
+   *
+   * 刻意做成"排队 + 幂等"而不是"立即生效"：模型不该有能力直接操纵界面，
+   * 它只能表达意图，由客户端在下一次同步时执行。这样即使用户此刻正在
+   * 手动切台，也不会被一条迟到的工具调用打断（那条会在 60 秒后作废）。
+   */
+  function panelCutTool() {
+    return {
+      name: 'bili_panel_cut',
+      description: '把面板的焦点（也就是声音）切到某一路上。'
+        + '房间号必须是当前面板里已经开着的那几路之一；不在面板里的会被拒绝并列出可选房间。'
+        + '指令是排队的，面板下次同步时执行，不会打断用户正在做的操作。',
+      parameters: {
+        type: 'object',
+        properties: {
+          room_id: {
+            type: 'string',
+            description: '要切过去的直播间号，必须是面板里已开着的一路。',
+          },
+        },
+        required: ['room_id'],
+        additionalProperties: false,
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => [{
+          type: 'text',
+          text: typeof value === 'string' ? value : JSON.stringify(value, null, 2),
+        }],
+      },
+      async execute(args) {
+        return enqueueCut(args || {})
+      },
+    }
+  }
+
+  // ── M6：给模型的两个工具 ──
+  //
+  // 与 simple-live 那套 `live_categories` / `live_search` 有意错开：
+  // 那些回答"网上一共有哪些直播间"，这两个回答**"你眼前这个面板"**——
+  // 用户在听哪一路、哪一路最热闹、我想换一路该怎么开口。
+  //
+  // 这层差异是有意的：检索类工具谁都能做（拉一遍公开接口即可），
+  // 而"读用户此刻的界面"只有装了这个面板的插件才做得到。
+  ctx.effect(() => {
+    const tools = ctx.get(TOOLS_SERVICE)
+    if (!tools || typeof tools.register !== 'function') {
+      console.warn('[dsh-bilibili-live] tools 服务不可达，模型侧工具跳过（面板功能不受影响）')
+      return () => {}
+    }
+    const disposers = [tools.register(panelWatchTool()), tools.register(panelCutTool())]
+    return () => { for (const dispose of disposers) { try { dispose() } catch { /* 忽略 */ } } }
+  })
+
   ctx.effect(() =>
     ctx.webServer.register({
       kind: 'prefix',
@@ -202,7 +457,7 @@ export async function apply(ctx) {
 
         // ── 健康检查：不鉴权，便于排查（不返回任何凭据或流地址）──
         if (route === '/ping') {
-          return json({ ok: true, version: '1.0.0', at: Date.now(), origin: originOf(ctx) })
+          return json({ ok: true, version: PLUGIN_VERSION, at: Date.now(), origin: originOf(ctx) })
         }
 
         /**
@@ -627,6 +882,48 @@ export async function apply(ctx) {
         // ── 弹幕连接诊断（不给弹幕内容，只给状态，便于排查）──
         if (route === '/danmaku/status') {
           return json({ ok: true, channels: hub.stats() })
+        }
+
+        // ── M6：面板同步（客户端唯一的心跳）──
+        //
+        // 一次往返同时做三件事，省掉"上报一次 + 取决策一次 + 取指令一次"的三倍往返：
+        //   1. 把"此刻面板里有什么"记下来（客户端的输入参数）；
+        //   2. 算一次导播决定并返回（导播台要用，模型工具也用）；
+        //   3. 把模型排队的指令交给客户端执行（队列最多存 60 秒）。
+        //
+        // 字段全部可选、全部容错：这是浏览器送来的运行态，一条畸形上报
+        // 只该让模型少知道点东西，不该把 Host 弄崩。
+        if (route === '/panel/sync') {
+          const cells = parseCells(url.searchParams.get('cells'))
+          if (cells !== null) {
+            panelState = {
+              cells,
+              cols: Math.max(1, Math.min(3, Number(url.searchParams.get('cols')) || 1)),
+              activeId: String(url.searchParams.get('active') || '').slice(0, 16),
+              at: Date.now(),
+            }
+          }
+          const using = cells !== null ? cells : panelState.cells
+          const decision = directorDecision(using, url.searchParams.get('active') || panelState.activeId)
+          /**
+           * 冷却在这里起算，而不是在 `decideDirector` 里面。
+           *
+           * 那个函数是**纯的**：读接口（`bili_panel_watch`）每调一次也会算一份决策，
+           * 如果在里面记账，模型只是想"看看现在该听谁"就会白白吃掉一次换台额度。
+           *
+           * 而且只有 `director=1`（客户端确认跟播开着）才记账 —— 跟播关着时
+           * 返回的 cut 只是一句建议，客户端并不会执行，不能算切过一次。
+           */
+          if (decision.action === 'cut' && url.searchParams.get('director') === '1') {
+            lastCutAt = Date.now()
+          }
+          // 过期的指令直接丢弃：页面刷新/切会话后，一条十分钟前的"换台"
+          // 突然生效，比不执行更糟。
+          const now = Date.now()
+          panelCommands = panelCommands.filter((cmd) => now - cmd.at <= 60000)
+          const commands = panelCommands.slice(0, 4)
+          panelCommands = panelCommands.filter((cmd) => !commands.includes(cmd))
+          return json({ ok: true, at: now, decision, commands, cells: using.length })
         }
 
         return json({ ok: false, error: 'unknown route: ' + route }, 404)

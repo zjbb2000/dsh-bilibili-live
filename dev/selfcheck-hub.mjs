@@ -300,6 +300,50 @@ console.log('坏帧不炸整个订阅')
   hub.dispose()
 }
 
+console.log('M6：热度观测（导播台的唯一输入，算错了就会瞎切台）')
+{
+  connections.length = 0
+  const hub = makeHub()
+  check('没有订阅者的房间热度是 null（"未知"不是"冷"）', hub.heatOf('4040') === null)
+
+  const received = []
+  hub.subscribe('4040', (event, data) => { if (event === 'danmaku') received.push(data) })
+  await tick(20)
+  const conn = connections[connections.length - 1]
+  conn.authOk()
+
+  const heat0 = hub.heatOf('4040')
+  check('刚连上时 total=0（还没热身）', heat0 && heat0.total === 0 && heat0.perMinute === 0, JSON.stringify(heat0))
+  check('一条都没收到时 idleSec 为 null（不是 0 秒）', heat0 && heat0.idleSec === null)
+
+  // 打三条普通弹幕进去
+  for (let i = 0; i < 3; i += 1) {
+    conn.push(businessPacket([{ cmd: 'DANMU_MSG', info: [[0, 1, 25, 16777215], '热' + i, [1, 'x'], [], [], [], '', 0] }]))
+  }
+  await tick(10)
+  const heat1 = hub.heatOf('4040')
+  check('三条弹幕都计入 total', heat1 && heat1.total === 3, JSON.stringify(heat1))
+  check('一分钟窗口里有这三条', heat1 && heat1.perMinute === 3, JSON.stringify(heat1))
+  check('五秒均值大于 0（瞬时热度）', heat1 && heat1.perSecond > 0, JSON.stringify(heat1))
+  check('刚说完话 idleSec 是 0 左右（不是 null）', heat1 && heat1.idleSec !== null && heat1.idleSec <= 2,
+    JSON.stringify(heat1))
+  check('peak 记到本次连接最高秒计数', heat1 && heat1.peak >= 1, JSON.stringify(heat1))
+
+  // 礼物不该算"有人在聊"
+  const before = hub.heatOf('4040').total
+  conn.push(businessPacket([{ cmd: 'SEND_GIFT', data: { uid: 1, uname: '甲', giftName: '辣条', num: 1 } }]))
+  await tick(10)
+  check('礼物与 SC 不计入热度（只统计真的在说话）', hub.heatOf('4040').total === before,
+    String(hub.heatOf('4040').total))
+
+  // stats() 里也带上热度，诊断页能直接看
+  check('stats() 带每一路的热度读数', hub.stats()[0].heat && typeof hub.stats()[0].heat.perMinute === 'number')
+
+  // 订阅者走光后通道被回收，热度跟着变回"未知"
+  hub.dispose()
+  check('dispose 之后热度也是 null', hub.heatOf('4040') === null)
+}
+
 console.log('卸载时释放全部上游连接')
 {
   connections.length = 0
