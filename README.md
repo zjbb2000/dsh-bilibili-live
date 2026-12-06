@@ -27,12 +27,17 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
   full list, grouped into live, rerun, and offline.
 - **Rooms that are not live.** A room with no live stream plays that streamer's most recently
   published replay as on-demand video, instead of showing an error.
-- **Follow the crowd, not the mouse.** With several rooms open, the `跟播` switch keeps sound on
-  whichever room is being talked about right now and ducks the others to 12% instead of muting
-  them. It only moves when one room leads by a clear margin, it never cuts twice within
-  20 seconds, and it does not touch a room the moment a single cell stops chattering — a room
-  counts as "quiet" only after it has actually warmed up. Click any cell to take over; the
-  takeover lasts 90 seconds and then hands control back on its own.
+- **One room, or all of them.** With several rooms open, `只听这路` keeps sound on the focused
+  cell and mutes the rest; clicking it again restores every room, and clicking any other cell
+  moves the sound there. There is no automatic switching — which room you hear is your decision,
+  not a guess. (An earlier version ranked rooms by danmaku volume and moved the sound on its own;
+  the rules needed explaining before they could be trusted, which made it worse than doing
+  nothing. It was removed.)
+- **Drag an avatar onto the conversation.** Dropping a live streamer avatar from the session
+  header onto the chat area plays that room behind the whole interface, like a wallpaper: the
+  sidebar and composer become translucent and a radial scrim keeps the centre readable. A
+  permanent badge offers `关闭背景` and a cover/contain toggle. This room starts muted — it is
+  something you glance at.
 - **Pop out, or keep it.** Any cell can go into the system picture-in-picture window, which
   keeps playing while you are in another application — not a floating element inside the page.
   The same cell can be saved to a local file with the browser's own encoder: no ffmpeg, no
@@ -59,11 +64,12 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
    panel toolbar and scan the QR code with the Bilibili app.
 4. Hover over a playing video to see its title, status, and stream details at the top of the
    picture.
-5. With more than one cell open, turn on `跟播` (follow) in the toolbar to let danmaku activity
-   decide which room gets the sound. The strip underneath tells you why it moved; clicking a
-   cell cancels it for 90 seconds.
+5. With more than one cell open, `只听这路` keeps sound on the focused cell only; click any
+   other cell to move the sound there, and click the button again to restore every room.
 6. The two small buttons at the lower left of a playing cell pop it out to picture-in-picture
    and start or stop a local recording.
+7. Drag a streamer avatar from the session header onto the conversation to use that room as a
+   background.
 
 ## Requirements and limitations
 
@@ -85,9 +91,14 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
   Rooms whose codec the browser cannot decode cannot be recorded.
 - **Picture-in-picture depends on the browser.** Safari and current Chromium have it; where it is
   missing the button does not appear instead of failing when pressed.
-- **Follow playback is a guess, and it is labelled as one.** It ranks rooms by danmaku volume,
-  which is not the same thing as "most interesting", and a room with a quiet chat can still be
-  the one you want. That is why it starts off, explains every move, and yields to your clicks.
+- **The background layer mounts on `document.body`.** It has to: the host's overlay container
+  carries `z-index:20` with `position:absolute`, which creates a stacking context, so a negative
+  z-index placed inside it cannot reach behind the UI and would cover the entire interface
+  instead. The cost is that these nodes sit outside React's tree, so the plugin removes them
+  itself on unmount (covered by a self-check).
+- **The background and the sidebar panel each open their own stream.** The same room is decoded
+  twice, so bandwidth and decoding both double. The background keeps playing after the panel is
+  closed, which is the deliberate trade.
 - **Not affiliated with Bilibili.** This is an unofficial fan tool. It reads public pages with
   your own logged-in account and does not redistribute broadcasts. Recordings are for your own
   use.

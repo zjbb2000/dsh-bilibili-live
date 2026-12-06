@@ -48,7 +48,28 @@ const fakeStorage = {
 
 // ── 假 window / React / ModuleLoader ──
 let registration
-globalThis.window = { localStorage: fakeStorage, MediaSource: undefined }
+/**
+ * 假 window。
+ *
+ * `addEventListener` 必须给：M7 的壁纸层在 apply() 里挂一对 dragover/drop
+ * 监听（拖头像进对话页），没有它 apply 会直接抛 —— 而这类"注册期就崩"
+ * 恰恰是自检最该抓到的东西，不是该被桩掩盖的。
+ * 监听表留出来，方便断言"挂上了、也能摘干净"。
+ */
+const windowListeners = new Map()
+globalThis.window = {
+  localStorage: fakeStorage,
+  MediaSource: undefined,
+  addEventListener(type, fn) {
+    if (!windowListeners.has(type)) windowListeners.set(type, new Set())
+    windowListeners.get(type).add(fn)
+  },
+  removeEventListener(type, fn) {
+    const set = windowListeners.get(type)
+    if (set) set.delete(fn)
+  },
+  dispatchEvent: () => true,
+}
 globalThis.window.__ModuleLoader__ = {
   load: (reg) => { registration = reg },
 }
@@ -155,20 +176,26 @@ check('注册了 body', bodyReg !== undefined)
 check('注册了 title', titleReg !== undefined)
 check('body 的 key 等于 definition.id', bodyReg && bodyReg.key === def.id, bodyReg && bodyReg.key)
 check('title 的 key 等于 definition.id', titleReg && titleReg.key === def.id, titleReg && titleReg.key)
-// M4 返工：「+ 新开一路」在面板工具栏里（加一格），**不**再往 shell.overlay 注册浮动按钮。
+// M4 返工：「+ 新开一路」在面板工具栏里（加一格），**不**往 shell.overlay 注册浮动按钮。
 //   那个按钮和右侧栏自带的 guide 入口重复，用户明确否决。
-const overlayReg = log.slotRegistrations.find((r) => r.name === 'shell.overlay')
-check('M4 返工：不再往 shell.overlay 注册浮动按钮', overlayReg === undefined,
-  JSON.stringify(overlayReg && { id: overlayReg.id }))
-// M5.1 新增顶部栏入口后，slot 注册应为 body + title + header.utilities 三处；
-// 数量钉死，防止以后又悄悄多出第四个入口。
+//
+// M7 收窄了这条禁令：shell.overlay 现在**允许且仅允许**壁纸层一个注册。
+//   它和"浮动按钮"是两回事 —— 壁纸是 z-index 为负的背景层，不占位、不吃事件、
+//   不提供第二个入口。所以断言从"不许有任何注册"改成"只许壁纸层这一个"。
+const overlayRegs = log.slotRegistrations.filter((r) => r.name === 'shell.overlay')
+check('M7：shell.overlay 只有一个注册（壁纸层）', overlayRegs.length === 1,
+  JSON.stringify(overlayRegs.map((r) => r.id)))
+check('M7：那个注册就是壁纸层，且用 id 不是 key',
+  overlayRegs[0] && overlayRegs[0].id === PKG.name + '.wallpaper' && overlayRegs[0].key === undefined,
+  JSON.stringify(overlayRegs[0]))
 const headerReg = log.slotRegistrations.find((r) => r.name === 'conversation.session.header.utilities')
 check('M5.1：注册了顶部栏入口（conversation.session.header.utilities）', headerReg !== undefined)
 check('M5.1：顶部栏入口是 list slot，注册用 id 不是 key',
   headerReg && typeof headerReg.id === 'string' && headerReg.id === PKG.name + '.live-now' &&
   headerReg.key === undefined, JSON.stringify(headerReg))
-check('M4 返工 + M5.1：slot 注册恰好 body/title/顶部栏三处',
-  log.slotRegistrations.length === 3, String(log.slotRegistrations.length))
+// body + title + 顶部栏 + 壁纸层。数量钉死，防止以后又悄悄多出第五个。
+check('slot 注册恰好 body/title/顶部栏/壁纸四处',
+  log.slotRegistrations.length === 4, String(log.slotRegistrations.length))
 
 // ★「面板一片空白」回归点：body 必须挂在本地 ErrorBoundary 后面，
 // 否则任何渲染错误冒泡到宿主 SlotErrorBoundary 都会被 abdicate 成空白 deadCell。
@@ -443,17 +470,17 @@ console.log('M5.3：点主播优先复用空闲播放器 + 直接起播（纯函
   check('同一格再次点播会换 token（能重新起播）', cell.pendingPlay.token > t1 && cell.pendingPlay.roomId === '5440')
 }
 
-console.log('M6：导播台偏好 / 出圈 / 录制（纯函数与静态契约）')
+console.log('M6：Solo 偏好 / 出圈 / 录制（纯函数与静态契约）')
 {
   const {
-    readDirectorPref, writeDirectorPref, DUCK_LEVEL, DIRECTOR_POLL_MS,
+    readDirectorPref, writeDirectorPref, DIRECTOR_POLL_MS,
     pickRecorderMime, formatDuration, recordingFileName,
   } = mod.__test__
   const source = readFileSync(CLIENT, 'utf8')
 
-  // ── 偏好：缺省必须是关 ──
+  // ── 偏好：缺省必须是"全部出声" ──
   storage.clear()
-  check('导播缺省关（自动切声音不能装好就开始）', readDirectorPref() === false)
+  check('Solo 缺省关（所有路都出声）', readDirectorPref() === false)
   writeDirectorPref(true)
   check('打开后写进 localStorage', storage.get('dsh-bili-live.director') === '1')
   check('再读仍是开', readDirectorPref() === true)
@@ -462,10 +489,33 @@ console.log('M6：导播台偏好 / 出圈 / 录制（纯函数与静态契约�
   storage.set('dsh-bili-live.director', 'yes')
   check('脏值不当成开（只认精确的 1）', readDirectorPref() === false)
 
-  // ── 压低系数：必须是"听得见但不抢戏"那一档 ──
-  check('压低系数在 0.05~0.2 之间（不归零，也不糊成一片）',
-    DUCK_LEVEL > 0.05 && DUCK_LEVEL < 0.2, String(DUCK_LEVEL))
-  check('导播轮询 5 秒（比 5 秒热度窗口略长，不重复读同一份）', DIRECTOR_POLL_MS === 5000)
+  check('面板同步 5 秒一次', DIRECTOR_POLL_MS === 5000)
+
+  // ── 纯手动：自动决策那一套必须已经删干净 ──
+  check('没有自动换台（不再有 cut/keep/hold 决策）',
+    !/action \*=== *'cut'/.test(source) && !/decision\.cutTo/.test(source))
+  check('没有迟滞/冷却/预热参数残留',
+    !/SWITCH_RATIO|COOLDOWN_MS|WARMUP_COUNT|IDLE_PER_SECOND/.test(source))
+  check('没有"接管窗口"这种隐藏状态', !/manualUntil/.test(source))
+  check('声音跟焦点走 = 手动 Solo', /function toggleSolo\(/.test(source) && /soloOn/.test(source))
+
+  // ★ 这类"删了一半"最容易留下的活炸弹：代码里还引用着已经删掉的变量。
+  //   静态检查抓得到，跑起来才发现的代价是一次白屏。
+  check('没有引用已删除的 directorOn（会导致运行时 ReferenceError）',
+    !/\bdirectorOn\b/.test(source))
+  check('没有引用已删除的 duckedRooms',
+    !/\bduckedRooms\b/.test(source))
+  check('没有引用已删除的 directorNote / manualUntil（隐藏的接管状态）',
+    !/\bdirectorNote\b/.test(source) && !/\bmanualUntil\b/.test(source))
+
+  // ── bug 2：静音不能改写音量 ──
+  check('Solo 用 video.muted，不改 volume', /video\.muted = shouldMute/.test(source))
+  check('不再有 volume × 系数这种写法', !/volume \* DUCK_LEVEL/.test(source))
+  check('不再有 lastApplied 这种"赌时序"的补丁', !/lastApplied/.test(source.replace(/^\s*\*.*$/gm, '')))
+  check('volumechange 回写恢复成朴素判断（音量变了就是用户改的）',
+    /if \(Math\.abs\(video\.volume - player\.volume\) > 0\.001\) \{/.test(source))
+  check('拖音量会顺手取消静音（否则拖了没声音）',
+    /next > 0 && player\.video\.muted/.test(source))
 
   // ── 录制：不支持时必须能优雅退场 ──
   check('本机无 MediaRecorder 时挑不到 mime（按钮据此隐藏）', pickRecorderMime() === '')
@@ -478,29 +528,82 @@ console.log('M6：导播台偏好 / 出圈 / 录制（纯函数与静态契约�
   check('文件名带扩展名与时间戳', /\.mp4$/.test(name) && /-\d{8}-\d{4}\.mp4$/.test(name), name)
 
   // ── 静态契约：这几条一旦回退，功能就静默失效 ──
-  // 注释里提到 ffmpeg 是**对比说明**（"我们不需要它"），不是依赖；
-  // 真正要钉的是"没有可执行地调用它"——spawn / exec / require 都算。
   check('采集走浏览器原生 captureStream（没有可执行地调用 ffmpeg）',
     /captureStream/.test(source) &&
-    !/(spawn|execFile|execSync|require)\([^)]*ffmpeg/i.test(source) &&
-    !/ffmpeg["']\s*\)/.test(source))
+    !/(spawn|execFile|execSync|require)\([^)]*ffmpeg/i.test(source))
   check('录制用 MediaRecorder 且按秒切片', /new window\.MediaRecorder/.test(source) && /recorder\.start\(1000\)/.test(source))
   check('录制前检查 readyState（没画面录出来是 0 字节）', /readyState < 2/.test(source))
   check('录完释放轨道（否则编码器常驻）', /\.getTracks\(\)\)[\s\S]{0,120}track\.stop\(\)/.test(source))
   check('画中画走系统 API 而不是假浮窗',
     /requestPictureInPicture/.test(source) && /exitPictureInPicture/.test(source))
   check('没有画中画能力时按钮不出现', /requestPictureInPicture\) === 'function'/.test(source))
-  check('导播切换前避让正在录制的那一路', /isRecordingCell\(target\.id\)/.test(source))
-  check('手动调过音量的格子不再被导播压', /cell\.manualVolume/.test(source))
-  check('导播切换时其余路乘系数而不是跳到 0', /player\.volume \* DUCK_LEVEL/.test(source))
-  check('压低期间不把系数后的值当成用户音量（按写入值比对，不靠定时器）',
-    /player\.lastApplied/.test(source) &&
-    /Math\.abs\(video\.volume - player\.lastApplied\) < 0\.001/.test(source) &&
-    !/player\.ducking/.test(source))
-  check('用户点格子 = 手动接管（90 秒）', /manualUntil\.current = Date\.now\(\) \+ 90000/.test(source))
+  check('Solo 只在多路时出现（单路没有"听谁"的问题）', /cells\.length > 1 && h\('button'/.test(source))
   check('面板不可见时不同步（与弹幕同一纪律）',
     /if \(!visible\) return \(\) => \{\}[\s\S]{0,400}visibilityState === 'hidden'/.test(source))
-  check('导播只在多路时出现（单路没有"该听谁"）', /cells\.length > 1 && h\('button'/.test(source))
+  check('切换焦点时 Solo 跟着挪过去', /function activateCell\(id\)[\s\S]{0,600}soloOn/.test(source))
+  check('格子增删后重算 Solo（否则关掉一路会留下永久静音）',
+    /\}, \[cells\.length, soloOn\]\)/.test(source))
+}
+
+console.log('M7：拖头像到对话页当背景（静态契约 + 注册行为）')
+{
+  const { WALLPAPER_SLOT, WALLPAPER_ENTRY_ID, WALLPAPER_MIME } = mod.__test__
+  const source = readFileSync(CLIENT, 'utf8')
+
+  check('落点是 shell.overlay（frame-wide 浮层）', WALLPAPER_SLOT === 'shell.overlay', WALLPAPER_SLOT)
+  check('注册 id 带包名（避免与别的 overlay 撞车）',
+    WALLPAPER_ENTRY_ID === PKG.name + '.wallpaper', WALLPAPER_ENTRY_ID)
+  check('自定义拖拽 MIME（不抢宿主的附件拖放）',
+    WALLPAPER_MIME === 'application/x-dsh-bili-live-room', WALLPAPER_MIME)
+
+  // ── 这几条是"背景层"能不能成立的全部 ──
+  check('媒体层 z-index 为负（压在 UI 背后，而不是盖在 UI 上）',
+    /z-index: -2/.test(source), '找不到 z-index: -2')
+  check('媒体层不吃指针事件（否则整个界面点不动）',
+    /\.dshbw-layer \{[^}]*pointer-events: none/s.test(source))
+
+  // ★ 宿主实测陷阱：shell.overlay 的容器自带 z-index:20 + position:absolute，
+  //   是层叠上下文 —— 负 z-index 挂进去就逃不出来，视频会把整个界面盖住。
+  //   所以媒体层必须直接挂 body。这条一旦回退，界面会被背景吃掉。
+  check('媒体层直接挂 document.body（不能挂在 shell.overlay 容器里）',
+    /document\.body\.appendChild\(layer\)/.test(source))
+  check('卸载时把媒体层与遮罩一起摘掉（不留孤儿节点）',
+    /layer\.remove\(\)/.test(source) && /scrim\.remove\(\)/.test(source))
+  check('只有退出徽标留在 overlay 里（它本来就该在最上层）',
+    /className: 'dshbw-badge'/.test(source))
+  check('有遮罩层压暗四周（保证对话文字可读）',
+    /\.dshbw-scrim/.test(source) && /radial-gradient/.test(source))
+  check('铺满 / 完整两种模式', /object-fit: cover/.test(source) && /object-fit: contain/.test(source))
+  check('背景默认静音（背景是余光，不该突然出声）',
+    /video\.muted = true/.test(source), '没有设置 muted')
+  check('背景层自己取流，不借用面板里的 <video>（面板关掉背景也能活）',
+    /function makeWallpaperLayer/.test(source) && /createChannel\(\)/.test(source))
+  check('背景层自己建 <video>（不复用面板节点，避免被卸载带走）',
+    /document\.createElement\('video'\)/.test(source))
+
+  // ── 必须存在看得见、点得到的退出 ──
+  check('有「关闭背景」按钮（关不掉 = 界面坏掉）', /关闭背景/.test(source))
+  check('退出按钮在常驻徽标里，不是藏在某个菜单里', /\.dshbw-badge/.test(source))
+
+  // ── 让外壳让开：必须走 theme.overrideTokens，而不是硬盖 body 属性 ──
+  check('用 theme.overrideTokens 让外壳透出背景', /overrideTokens\('dsh-bilibili-live'/.test(source))
+  check('不硬写 body[data-...] 选择器去抢宿主的样式',
+    !/body\[data-ds-dark-theme\]/.test(source))
+  check('令牌换成半透明而不是全透明（否则文字读不清）',
+    /const alpha = '\.\d+'/.test(source) && /'rgba\(' \+ rgb \+ ',' \+ alpha/.test(source),
+    '没有找到 alpha 常量构造')
+
+  // ── 拖拽源 ──
+  check('顶部栏头像可拖', /draggable: true/.test(source))
+  check('拖动时写入自定义 MIME', /setData\(WALLPAPER_MIME/.test(source))
+  check('拖放目标挂在 window 上并用捕获阶段（先于宿主决定吃不吃）',
+    /addEventListener\('dragover', onDragOver, true\)/.test(source) &&
+    /addEventListener\('drop', onDrop, true\)/.test(source))
+  check('没有拖动进行时一律放行（不干扰宿主的附件拖放）',
+    /if \(!draggingRoom\) return/.test(source))
+  check('卸载时摘掉两个监听（不留全局副作用）',
+    /removeEventListener\('dragover', onDragOver, true\)/.test(source) &&
+    /removeEventListener\('drop', onDrop, true\)/.test(source))
 }
 
 console.log('M5.1：顶部栏入口 / 在播头像（纯函数 + 静态契约）')

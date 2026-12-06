@@ -372,6 +372,91 @@ window.__ModuleLoader__.load({
       return hlsLoading
     }
 
+    // ─────────────── M7：拖到对话页当背景（模块级，跨组件共享） ───────────────
+    //
+    // 需求来自一句很具体的话："把顶部正在直播的头像拖到对话页，就像壁纸那样播"。
+    //
+    // 技术上分两层，跟"页面里浮一个 div"完全不是一回事：
+    //   1. **媒体层**：一个 `shell.overlay` 里的 React 组件，里面是 `<video>`；
+    //      它被放在整帧之上、但通过 z-index 压到 UI 背后（见 WALLPAPER_CSS）。
+    //   2. **让外壳让开**：光有背景没用 —— 宿主的侧栏、内容区、输入框都是不透明
+    //      背景色，会把背景整块盖住。所以要通过 `theme.overrideTokens` 把几个
+    //      bg 别名词换成半透明，外壳才"透"出来。
+    //
+    // 为什么要走 `overrideTokens` 而不是自己写 CSS 覆盖 `body[data-...]`：
+    // 那是**宿主声明的服务**，层级会随主题正确叠加与撤除；而硬盖 body 属性
+    // 依赖宿主的 DOM 细节，宿主改一次类名就全崩（wallpaper 那类做法就踩过
+    // "选择器优先级输给宿主"的坑，只能靠 !important 硬顶）。
+    const WALLPAPER_EVENT = 'dsh-bili-live:wallpaper'
+    /** 拖拽时的 MIME：带自定义类型，避免和宿主自己的拖放（附件等）互相误吃。 */
+    const WALLPAPER_MIME = 'application/x-dsh-bili-live-room'
+
+    function requestWallpaper(payload) {
+      try {
+        window.dispatchEvent(new CustomEvent(WALLPAPER_EVENT, { detail: payload || null }))
+      } catch (e) {
+        console.warn('[dsh-bili-live] 派发壁纸事件失败：' + (e && e.message))
+      }
+    }
+
+    /**
+     * 壁纸层的样式。
+     *
+     * 关键点：`z-index` 必须是负值才能压到 UI 背后；`pointer-events:none`
+     * 保证它不吃任何点击（否则整个界面都点不动了 —— 这是这类背景层最容易
+     * 踩的坑）。`object-fit: cover` 铺满，配一层从中心透明的径向蒙版，
+     * 让中间的对话文字仍然读得清（这是"壁纸"和"挡字"的分界）。
+     */
+    const WALLPAPER_CSS = `
+/*
+ * ★ 这一层必须挂在 document.body 上，不能挂在 shell.overlay 的容器里。
+ *
+ * 实测宿主布局（dsh-client-ui-layout 的 AppFrame.module.css）：
+ *   .overlayLayer { z-index: 20; position: absolute; inset: 0 }
+ *   .overlayLayer > * { pointer-events: auto }
+ *
+ * 两件事：
+ *   1. z-index:20 + position:absolute 让 overlayLayer **建立了层叠上下文**，
+ *      因此它内部一切再大的负 z-index 都逃不出这层 —— 视频会画在 20 层上，
+ *      把整个界面盖住（而且点不动）。
+ *   2. overlayLayer > * { pointer-events: auto } 会把我这一层的 pointer-events:none 顶掉。
+ * 所以：**媒体层挂 body（z-index:-2，真正在 UI 背后）**，
+ *       只有那颗退出徽标留在 overlayLayer 里（它本来就该浮在最上层）。
+ */
+.dshbw-layer {
+  position: fixed; inset: 0; z-index: -2;
+  overflow: hidden; pointer-events: none;
+  opacity: 0; transition: opacity .45s ease;
+  background: #05070b;
+}
+.dshbw-layer[data-on] { opacity: 1; }
+.dshbw-layer > video {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  object-fit: cover; display: block;
+  background: #05070b;
+}
+.dshbw-layer[data-fit="contain"] > video { object-fit: contain; }
+/* 蒙版：中间透、四周压暗 —— 保证对话文字在亮画面上也读得清 */
+.dshbw-scrim {
+  position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    radial-gradient(ellipse at center, rgba(0,0,0,var(--dshbw-scrim-center,.18)) 0%,
+                    rgba(0,0,0,var(--dshbw-scrim-edge,.62)) 100%);
+}
+/* 退出徽标：浮在 UI 之上（它在 overlayLayer 里，天然可点） */
+.dshbw-badge {
+  position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 8px;
+  padding: 4px 10px; border-radius: 999px;
+  background: rgba(0,0,0,.68); color: #fff;
+  font: 11px/1.4 system-ui, -apple-system, sans-serif;
+  backdrop-filter: blur(6px);
+}
+`
+    /** 拖动开始时的载荷（dragstart 只有 dataTransfer，塞不进对象）。 */
+    let draggingRoom = null
+
     // ─────────────── M6：导播台 / 出圈 / 录制（模块级，所有路共享） ───────────────
     /**
      * 导播开关的持久化键。
@@ -392,18 +477,7 @@ window.__ModuleLoader__.load({
       if (s !== null) s.setItem(DIRECTOR_KEY, value ? '1' : '0')
     }
 
-    /**
-     * 非焦点的音量系数。
-     *
-     * 0.12 而不是 0，也不是 multiview 的 0.2：
-     *   - 不归零：用户还得能听见"另一路突然炸了"，否则导播切错了他察觉不到；
-     *   - 比 0.2 更低：9 路同开时 8 路各 0.2 叠起来仍然是一片糊，
-     *     而 0.12 的叠加在等响感知上大致相当于一路的 0.35，能分辨出"有人在说话"
-     *     而听不清内容 —— 这正是"余光"该有的量。
-     */
-    const DUCK_LEVEL = 0.12
-
-    /** 导播轮询间隔。比弹幕计数窗口（5 秒）略长，避免读到同一份数据两次。 */
+    /** 面板同步间隔（上报给 Host，供模型工具读）。 */
     const DIRECTOR_POLL_MS = 5000
 
     /**
@@ -650,13 +724,12 @@ window.__ModuleLoader__.load({
         /** 静音前的音量，取消静音时恢复（面板里的 🔊 按钮用） */
         lastVolume: 0.8,
         /**
-         * 最近一次**由代码**写进 `<video>.volume` 的值。
+         * 这一路是否因为「只听这路」被静音。
          *
-         * `volumechange` 是异步派发的，唯一可靠的判据是"这个值是不是我刚写的"。
-         * 没有它，导播压到 0.096 会被当成用户把音量调成了 0.096，
-         * 于是永久改小、关掉跟播也回不去。
+         * 只用于 UI 提示（按钮上显示「已静音」）。真正的静音是 `<video>.muted`，
+         * 与 `volume` 正交 —— 这正是 bug 2 之后的设计：静音不再改写音量。
          */
-        lastApplied: -1,
+        soloMuted: false,
         notes: [],
         subscribers: new Set(),
 
@@ -1457,6 +1530,175 @@ window.__ModuleLoader__.load({
     }
 
 
+    // ─────────────── M7：壁纸层组件 ───────────────
+    /**
+     * 把一路直播画在对话页背后。
+     *
+     * 三条它必须自己负责的事（页面里塞个 video 是不够的）：
+     *   1. **自己取流**：不借用侧栏面板那一格的 `<video>` —— 那个元素在
+     *      DOM 别处、随时可能被卸载；这里独立取一条流，面板关掉背景也能活。
+     *   2. **让外壳让开**：通过 `ctx.theme.overrideTokens` 把 bg 别名词换成
+     *      半透明，否则内容区的不透明底色会把整块背景盖死。
+     *   3. **可退出**：必须有看得见、点得到的退出方式。这是 §1.4.1 那类教训
+     *      —— 关不掉的背景等于把界面变成一个坏掉的应用。
+     */
+    function makeWallpaperLayer(getTheme) {
+      function WallpaperLayer() {
+        const videoRef = React.useRef(null)
+        const channelRef = React.useRef(null)
+        const layerRef = React.useRef(null)
+        const scrimRef = React.useRef(null)
+        const [state, setState] = React.useState({ room: null, status: 'idle', error: '', fit: 'cover' })
+
+        /**
+         * 让外壳透出背景。
+         *
+         * 只改几个 bg 别名词，且都是**半透明**而不是全透明：
+         * 全透明会让侧栏/输入框和视频糊在一起、文字读不清。
+         * 用 `overrideTokens` 的好处是它与主题叠加、卸载时自动撤除，
+         * 不必自己记"原来是什么色"再手动还原。
+         */
+        React.useEffect(() => {
+          if (!state.room) return () => {}
+          const theme = getTheme()
+          if (!theme || typeof theme.overrideTokens !== 'function') return () => {}
+          const alpha = '.72'
+          const surface = (rgb) => ({ light: 'rgba(' + rgb + ',' + alpha + ')', dark: 'rgba(' + rgb + ',' + alpha + ')' })
+          return theme.overrideTokens('dsh-bilibili-live', {
+            '--dsw-alias-bg-base': { light: 'transparent', dark: 'transparent' },
+            '--dsw-alias-bg-layer-1': surface('255,255,255'),
+            '--dsw-alias-bg-layer-2': surface('246,246,250'),
+            '--dsw-specific-sidebar-fill': surface('250,250,252'),
+          })
+        }, [state.room])
+
+        /**
+         * 媒体层挂到 document.body。
+         *
+         * 为什么不用 React 的 portal 也不放在 shell.overlay 里：
+         * overlayLayer 自己带 z-index:20 + position:absolute，是层叠上下文，
+         * 里面任何负 z-index 都逃不出去，视频会盖住整个界面。
+         * 只有直接挂 body，z-index:-2 才真的落在 UI 背后。
+         *
+         * 代价是：这对 DOM 是"宿主不认识的节点"，所以**必须自己保证清理** ——
+         * 组件卸载时把两个节点都摘掉，不留孤儿。
+         */
+        React.useEffect(() => {
+          const layer = document.createElement('div')
+          layer.className = 'dshbw-layer'
+          layer.setAttribute('aria-hidden', 'true')
+          const video = document.createElement('video')
+          video.playsInline = true
+          video.muted = true
+          video.setAttribute('aria-label', '直播背景')
+          layer.appendChild(video)
+          document.body.appendChild(layer)
+
+          const scrim = document.createElement('div')
+          scrim.className = 'dshbw-scrim'
+          scrim.setAttribute('aria-hidden', 'true')
+          document.body.appendChild(scrim)
+
+          layerRef.current = layer
+          scrimRef.current = scrim
+          videoRef.current = video
+          // 让取流 effect 知道 video 就绪了
+          setState((prev) => ({ ...prev, ready: true }))
+
+          return () => {
+            try { layer.remove() } catch { /* 忽略 */ }
+            try { scrim.remove() } catch { /* 忽略 */ }
+            layerRef.current = null
+            scrimRef.current = null
+            videoRef.current = null
+          }
+        }, [])
+
+        // 开合与铺满模式：直接写节点属性（这些节点不在 React 的树里）
+        React.useEffect(() => {
+          const layer = layerRef.current
+          if (!layer) return
+          if (state.room) layer.setAttribute('data-on', '')
+          else layer.removeAttribute('data-on')
+          layer.setAttribute('data-fit', state.fit)
+        }, [state.room, state.fit, state.ready])
+
+        /** 起播一路（换房间时先拆旧的，避免两条流同时出声）。 */
+        React.useEffect(() => {
+          const room = state.room
+          const video = videoRef.current
+          if (!room || !video) return () => {}
+          let alive = true
+          const channel = createChannel()
+          channelRef.current = channel
+          channel.player.video = video
+          // 背景是"余光"，默认静音；用户要听声音可以点面板里那一路。
+          video.muted = true
+          setState((prev) => ({ ...prev, status: 'resolving', error: '' }))
+          const off = channel.player.subscribe((patch) => {
+            if (!alive) return
+            if (patch.status) setState((prev) => ({ ...prev, status: patch.status }))
+            if (patch.error) setState((prev) => ({ ...prev, error: String(patch.error) }))
+          })
+          void channel.play(String(room.roomId), 10000, 0)
+          return () => {
+            alive = false
+            try { off() } catch { /* 忽略 */ }
+            try { channel.stopPlayback() } catch { /* 忽略 */ }
+            if (channelRef.current === channel) channelRef.current = null
+          }
+        }, [state.room, state.ready])
+
+        /** 接收"把这一路放成背景"的请求（来自会话标题栏头像的拖放）。 */
+        React.useEffect(() => {
+          const onRequest = (event) => {
+            const detail = event && event.detail
+            if (!detail || !detail.roomId) {
+              setState((prev) => ({ ...prev, room: null, status: 'idle', error: '' }))
+              return
+            }
+            setState((prev) => ({
+              ...prev,
+              room: { roomId: String(detail.roomId), uname: String(detail.uname || ''), title: String(detail.title || '') },
+              status: 'resolving',
+              error: '',
+            }))
+          }
+          window.addEventListener(WALLPAPER_EVENT, onRequest)
+          return () => window.removeEventListener(WALLPAPER_EVENT, onRequest)
+        }, [])
+
+        // 样式只注入一次；卸载时摘掉（不在页面里留孤儿 <style>）
+        React.useEffect(() => {
+          const style = document.createElement('style')
+          style.setAttribute('data-dsh-bilibili-live', 'wallpaper')
+          style.textContent = WALLPAPER_CSS
+          document.head.appendChild(style)
+          return () => { try { style.remove() } catch { /* 忽略 */ } }
+        }, [])
+
+        // 只有徽标留在 overlay 里：它本来就该浮在最上层。
+        if (!state.room) return null
+        const label = (state.room.uname || state.room.roomId)
+          + (state.status === 'playing' ? '' : ' · ' + (STATUS_TEXT[state.status] || state.status))
+        return h('div', { className: 'dshbw-badge' },
+          h('span', null, '背景：' + label),
+          state.error ? h('span', { style: { color: '#ffb4b4' } }, state.error) : null,
+          h('button', {
+            style: { ...S.btn, height: 20, padding: '0 8px', fontSize: 10 },
+            onClick: () => setState((prev) => ({ ...prev, room: null, status: 'idle', error: '' })),
+            title: '把背景关掉（直播本身还在侧栏面板里继续）',
+          }, '关闭背景'),
+          h('button', {
+            style: { ...S.btn, height: 20, padding: '0 8px', fontSize: 10 },
+            onClick: () => setState((prev) => ({ ...prev, fit: prev.fit === 'cover' ? 'contain' : 'cover' })),
+            title: '铺满 / 完整切换',
+          }, state.fit === 'cover' ? '完整' : '铺满'),
+        )
+      }
+      return WallpaperLayer
+    }
+
     // ─────────────── React 组件 ───────────────
     const INITIAL_UI = {
       status: 'idle', mode: 'live', stream: null, room: null, error: null, note: null,
@@ -1609,18 +1851,20 @@ window.__ModuleLoader__.load({
         const onWaiting = () => { if (!player.suppressEvents) player.emit({ status: 'buffering' }) }
         const onStalled = () => { if (!player.suppressEvents) player.emit({ status: 'buffering' }) }
         const onPause = () => { if (!player.suppressEvents) player.emit({ status: 'paused' }) }
+        /**
+         * 用户在原生控制条上拖了音量 → 记回这一路的 player。
+         *
+         * ★ 这里就是 bug 2 的现场。上一版为了让导播能把声音"压低"，会在代码里
+         *   写 `video.volume = 用户音量 × 系数`，于是这个回调会把系数后的值
+         *   当成用户的新音量写回 `player.volume` —— 一次跟播就把音量永久改小。
+         *
+         *   当时的"修法"是记一个 `lastApplied` 去比对，但那只在"写入值恰好没被
+         *   浏览器二次调整"时成立，本质上还是在赌时序。真正的修法是**不要为了
+         *   静音去改 volume**（改 `muted`）。现在这里恢复成最朴素的一行：
+         *   音量变了就是用户改的，如实记下来。
+         */
         const onVolumeChange = () => {
           if (!video) return
-          // ★ M6：导播压音量时，`<video>.volume` 是"用户音量 × 系数"。
-          //   绝不能把它当成用户的新音量写回 player —— 一次跟播就会把这个人
-          //   的真实音量永久改小，而且关掉跟播也恢复不回来。
-          //
-          //   判据用「这个值是不是我们自己刚写上去的」（lastApplied），
-          //   而不是用一个时间标志位：volumechange 是**异步**派发的，
-          //   任何基于 setTimeout 的窗口都在赌时序。比对写入值则是确定的。
-          if (Math.abs(video.volume - player.lastApplied) < 0.001) return
-          // 用户在原生控制条上拖了音量 → 记回这一路的 player，
-          // 否则下次 play() 重新 attach 时会把旧值写回去，把用户的调整吞掉
           if (Math.abs(video.volume - player.volume) > 0.001) {
             player.volume = video.volume
             player.emit({ volume: video.volume })
@@ -1810,28 +2054,26 @@ window.__ModuleLoader__.load({
       }
 
       /**
-       * 应用导播的音量决定（M6）。
+       * 应用 Solo 的静音决定（M6，**修掉 bug 2 之后的样子**）。
        *
-       * 规则只有两条，故意保持简单：
-       *   - 被压的那一路 → `player.volume * DUCK_LEVEL`，**不归零**；
-       *   - 其余路 → 恢复用户自己的音量。
-       * 手动拖过音量的格子（`cell.manualVolume`）一律不碰 —— 用户的动作优先于算法。
+       * 上一版在这里乘 `DUCK_LEVEL` 写 `video.volume`，于是：
+       *   `volumechange` 异步派发 → 回写逻辑把"用户音量 × 0.12"当成用户的新音量
+       *   → 一次跟播就把音量永久改小、关掉也恢复不回来。
        *
-       * 依赖里放的是 `ducked` 的布尔值而不是 `volume`：每路音量本来就由 `<video>`
-       * 自己管，这里只负责"要不要乘那个系数"，不参与音量数值的存储。
+       * 现在**完全不碰 volume**，只写 `muted`：
+       *   - `muted` 是独立于音量的布尔量，写它不会触发"音量被改了"的语义；
+       *   - 用户的音量值原封不动存在 `player.volume` 里，取消静音立刻复原；
+       *   - 静音也不需要"记住静音前的值"这类还原逻辑，少一整类状态。
        */
       React.useEffect(() => {
         const video = player.video
         if (!video) return
-        // 用户手动拖过音量，就再也不压这一路 —— 手动接管优先于算法。
-        if (cell.manualVolume && ducked) return
-        const target = Math.min(1, Math.max(0, ducked ? player.volume * DUCK_LEVEL : player.volume))
-        if (Math.abs(video.volume - target) <= 0.001) return
-        // 先记账再写：volumechange 是异步派发的，写入值必须在那之前就记好，
-        // 否则回写逻辑会把我们压过的值当成用户的新音量。
-        player.lastApplied = target
-        try { video.volume = target } catch { /* 忽略 */ }
-      }, [ducked, player, cell])
+        const shouldMute = Boolean(ducked)
+        if (video.muted === shouldMute) return
+        video.muted = shouldMute
+        // 让 UI 上那两颗按钮跟着显示「已静音」，但**不动** player.volume
+        player.emit({ soloMuted: shouldMute })
+      }, [ducked, player])
 
       // 录制计时：只在录制时跑，停了就清（不要把定时器留成常驻开销）
       React.useEffect(() => {
@@ -1917,16 +2159,24 @@ window.__ModuleLoader__.load({
        * 小到点不着，所以面板里也给一套 —— 用户 2026-12-03 反馈"9 路时找不到调音量的地方"。
        * 两边写的是同一个 `player.volume`，任一入口改都会同步到 `<video>`。
        */
+      /**
+       * 改这一路的音量。
+       *
+       * 只有一件事：把值写进 player 和 `<video>`。
+       * 不涉及静音（`muted` 由 Solo 那条 effect 管），也不做任何"被压着就乘系数"的
+       * 处理 —— 那是 bug 2 的来源，已经删掉。
+       */
       function onVolume(value) {
         const next = Math.min(1, Math.max(0, Number(value)))
         player.volume = next
-        // 手动拖过音量 = 用户自己接管了这一路，导播不再压它。
-        // （否则用户每次调完音量，下一轮导播又把值改回去 —— 那是最招人烦的一种"聪明"）
-        cell.manualVolume = true
-        if (player.video) player.video.volume = next
-        // 被导播压着的路：基础音量照记，实际输出乘系数 ——
-        // 两者分开存，取消跟播时才能立刻恢复用户自己设的那个值。
-        if (ducked && player.video) player.video.volume = Math.min(1, next * DUCK_LEVEL)
+        if (player.video) {
+          player.video.volume = next
+          // 用户主动拖音量 = 他想听这一路，顺手取消静音（否则拖了没声音，很困惑）
+          if (next > 0 && player.video.muted) {
+            player.video.muted = false
+            player.emit({ soloMuted: false })
+          }
+        }
         player.emit({ volume: next })
       }
 
@@ -2531,6 +2781,9 @@ window.__ModuleLoader__.load({
     //      由 PlayerBody 消费，复用 M5 已有的 openFromFollowing（满 9 格/去重都走同一入口）；
     //   3. 轮询只在页面可见时跑，隐藏立即停（§6.3 第 7 条）。
     const HEADER_SLOT = 'conversation.session.header.utilities'
+    /** M7：壁纸层的落点（frame-wide 浮层，压到 UI 背后）。 */
+    const WALLPAPER_SLOT = 'shell.overlay'
+    const WALLPAPER_ENTRY_ID = 'dsh-bilibili-live.wallpaper'
     const HEADER_ENTRY_ID = 'dsh-bilibili-live.live-now'
     const HEADER_POLL_MS = 60 * 1000
     const MAX_HEADER_AVATARS = 5
@@ -2732,7 +2985,22 @@ window.__ModuleLoader__.load({
           return h('button', {
             key: 'hover-' + String(item.mid),
             style: S.hoverItem,
-            title: name + (title ? ' · ' + title : ''),
+            title: name + (title ? ' · ' + title : '') + '（也可以拖到对话页当背景）',
+            draggable: true,
+            onDragStart: (e) => {
+              const payload = {
+                roomId: String(item.roomId || ''),
+                uname: String(item.uname || ''),
+                title: String(item.title || ''),
+              }
+              draggingRoom = payload
+              try {
+                e.dataTransfer.setData(WALLPAPER_MIME, JSON.stringify(payload))
+                e.dataTransfer.setData('text/uri-list', 'https://live.bilibili.com/' + payload.roomId)
+                e.dataTransfer.effectAllowed = 'copy'
+              } catch { /* 忽略 */ }
+            },
+            onDragEnd: () => { draggingRoom = null },
             onClick: () => playEntry(item),
           },
             h('span', { style: S.hoverAvatar },
@@ -2782,9 +3050,26 @@ window.__ModuleLoader__.load({
             const label = entry.uname + (entry.title ? ' · ' + entry.title : '')
             return h('button', {
               key: String(entry.mid),
-              style: S.headerAvatar,
-              title: label,
+              style: { ...S.headerAvatar, cursor: 'grab' },
+              title: label + '（点一下开播；也可以拖到对话页当背景）',
               'aria-label': label,
+              // ★ M7：把头像拖到对话内容区 = 设成背景（见 WallpaperLayer）
+              draggable: true,
+              onDragStart: (e) => {
+                const payload = {
+                  roomId: String(entry.roomId || ''),
+                  uname: String(entry.uname || ''),
+                  title: String(entry.title || ''),
+                }
+                draggingRoom = payload
+                try {
+                  // 自定义 MIME 让宿主的附件拖放忽略它，我们的人也认得出
+                  e.dataTransfer.setData(WALLPAPER_MIME, JSON.stringify(payload))
+                  e.dataTransfer.setData('text/uri-list', 'https://live.bilibili.com/' + payload.roomId)
+                  e.dataTransfer.effectAllowed = 'copy'
+                } catch { /* 某些环境不给 setData，靠 draggingRoom 兜底 */ }
+              },
+              onDragEnd: () => { draggingRoom = null },
               onClick: () => playEntry(entry),
             },
               entry.face
@@ -3156,23 +3441,27 @@ window.__ModuleLoader__.load({
       //   那边 —— 焦点由用户点，其余路音量降到 20%；用户不动，声音就不动。
       //   这边 —— 焦点由弹幕热度自己移动，且带迟滞、冷却、预热、手动接管四条闸。
       // 用户点一下任意格子 = 接管，导播当轮放弃（见 onActivate 包装）。
-      const [directorOn, setDirectorOn] = React.useState(() => readDirectorPref())
       /**
-       * 被压低的那几路（存**房间号**而不是格 id）。
+       * ── M6 · 跟播（**完全手动**）──
        *
-       * 用房间号做键的理由：同一个主播可能被删掉又重开，格 id 会变，
-       * 而"这一路的声音该不该压"跟房间走更稳。房间里所有格子共享同一条上游，
-       * 也就共享同一个"该不该压"的答案。
+       * 这一版砍掉了上一版的自动导播（热度排序、迟滞、冷却、预热、接管窗口）。
+       * 理由很直接：那套规则要用户先理解"它凭什么切"，而绝大多数人的真实需求
+       * 只是"我现在只想听第 2 路" —— 点一下就完了，不需要一个会自己动的算法。
+       *
+       * 现在的语义只有两条，都能一眼看懂：
+       *   1. 默认**所有路都出声**，用户自己用每格自带的音量/静音控制；
+       *   2. 点工具栏的「只听这路」→ 只留焦点那一路出声，其余静音；
+       *      再点一次「恢复全部」→ 所有路回到各自原来的音量。
+       *
+       * 实现上不再乘系数，而是直接 mute：`<video>.muted` 是浏览器原生语义，
+       * 不参与音量数值，所以不存在"用户的音量被算法改小"这类问题
+       * （上一版正是因为要乘 DUCK_LEVEL，才引出那一串回写/还原的麻烦）。
        */
-      const [duckedRooms, setDuckedRooms] = React.useState([])
-      const [directorNote, setDirectorNote] = React.useState('')
-      /** 用户手动接管到什么时候（毫秒时间戳）。接管期内导播只报不切。 */
-      const manualUntil = React.useRef(0)
-      /** 录制中的格子 id 集合：导播切之前要查"那一路是不是正在录"。 */
+      const [soloOn, setSoloOn] = React.useState(() => readDirectorPref())
+      /** 哪些房间当前因为"只听这一路"而被静音。 */
+      const [soloMutedRooms, setSoloMutedRooms] = React.useState([])
+      /** 录制中的格子 id：切换焦点、Solo 都不该动它。 */
       const recordingCells = React.useRef(new Set())
-      /** 两个 ref 让轮询闭包读到最新值，而不必把整个 effect 重挂。 */
-      const directorOnRef = React.useRef(directorOn)
-      directorOnRef.current = directorOn
       const activeIdRef = React.useRef(activeId)
       activeIdRef.current = activeId
 
@@ -3183,21 +3472,74 @@ window.__ModuleLoader__.load({
       function isRecordingCell(id) { return recordingCells.current.has(id) }
 
       /**
-       * 面板同步：上报"此刻有什么"，取走"模型要我做什么"。
+       * 录制中的格子不参与 Solo 静音：用户正在录这一路，把它的声音掐掉
+       * 等于毁掉这段素材的现场。Solo 重算时要把它们排除在外。
+       */
+
+      /** 当前焦点那一路的房间号。 */
+      function activeRoomId() {
+        const cell = cellsRef.current.list.find((c) => c.id === activeIdRef.current)
+        return cell ? String((cell.channel.player && cell.channel.player.roomId) || '') : ''
+      }
+
+      /**
+       * 按 Solo 状态重算"该静音哪几路"。
        *
-       * 一个循环干三件事，因为它们本来就要一起发生：
-       *   1. 上报格子表（Host 才知道用户在听哪一路，模型工具才有数据）；
-       *   2. 拿导播决定（Host 侧算的，前端只执行 —— 算法只写一处）；
-       *   3. 取走模型排队的指令（换焦点）。
-       * 每 5 秒一次，页面不可见就停（与弹幕同一纪律，§6.3 第 7 条）。
+       * 抽成函数是因为它要在三个地方被调用：开关 Solo、切焦点、格子增删。
+       * 每次都是**从头算**（不是增量改），避免"关掉一路后有几路永远静音着"
+       * 这种越用越脏的状态。
+       */
+      function applySolo(on) {
+        if (!on) { setSoloMutedRooms([]); return }
+        const keep = activeRoomId()
+        setSoloMutedRooms(cellsRef.current.list
+          .map((c) => String((c.channel.player && c.channel.player.roomId) || ''))
+          .filter((roomId) => roomId && roomId !== keep))
+      }
+
+      function toggleSolo() {
+        const next = !soloOn
+        setSoloOn(next)
+        writeDirectorPref(next)
+        applySolo(next)
+      }
+
+      /**
+       * 点格子：切焦点；Solo 开着时顺带把"该静音谁"跟着挪过去。
+       *
+       * 不再有"接管窗口"：焦点就是用户的动作，不需要跟算法抢。
+       */
+      function activateCell(id) {
+        setActiveId(id)
+        activeIdRef.current = id
+        if (soloOn) {
+          const cell = cellsRef.current.list.find((c) => c.id === id)
+          const keep = cell ? String((cell.channel.player && cell.channel.player.roomId) || '') : ''
+          setSoloMutedRooms(cellsRef.current.list
+            .map((c) => String((c.channel.player && c.channel.player.roomId) || ''))
+            .filter((roomId) => roomId && roomId !== keep))
+        }
+      }
+
+      // 格子增删后重算一次：关掉一路之后原来被静音的那几路要跟着更新。
+      React.useEffect(() => {
+        if (soloOn) applySolo(true)
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [cells.length, soloOn])
+
+      /**
+       * 面板同步：只做两件事 —— 上报"此刻有什么"，取走模型的排队指令。
+       *
+       * 不再参与任何自动决策（那是上一版导播台的事）。上报仍要保留，
+       * 因为 `bili_panel_watch` / `bili_panel_cut` 这两个工具靠它工作。
+       * 每 5 秒一次，页面不可见就停（与弹幕同一纪律）。
        */
       React.useEffect(() => {
         if (!visible) return () => {}
         let alive = true
         const tick = async () => {
           if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-          const s = cellsRef.current
-          const report = s.list.map((c) => ({
+          const report = cellsRef.current.list.map((c) => ({
             id: c.id,
             roomId: String((c.channel.player && c.channel.player.roomId) || ''),
             label: String((c.channel.player && c.channel.player.room && c.channel.player.room.title) || ''),
@@ -3208,78 +3550,22 @@ window.__ModuleLoader__.load({
             cells: JSON.stringify(report),
             cols: String(cols),
             active: String(activeIdRef.current || ''),
-            // Host 只在跟播真的开着时才把这次决定记为"已切过"（冷却起算）。
-            // 关着的时候返回的 cut 只是一句建议，不该吃掉换台额度。
-            director: directorOnRef.current ? '1' : '0',
           }).catch(() => null)
           if (!alive || !r || !r.ok) return
 
-          // ③ 先执行指令（模型/用户意图优先于自动决定）
+          // 模型排队的指令：切到某一路。走的还是 activateCell，Solo 会跟着动。
           for (const cmd of r.commands || []) {
             if (cmd && cmd.kind === 'focus' && cmd.roomId) {
               const target = cellsRef.current.list.find((c) =>
                 String((c.channel.player && c.channel.player.roomId) || '') === String(cmd.roomId))
-              if (target) {
-                setActiveId(target.id)
-                setDirectorNote('已按指令切到 ' + (target.channel.player.room && target.channel.player.room.title || cmd.roomId))
-              }
+              if (target) activateCell(target.id)
             }
           }
-
-          const decision = r.decision || null
-          if (!decision) return
-          setDirectorNote(decision.reason || '')
-
-          // ② 只在导播打开、且用户没在手动接管时才真的动手
-          if (!directorOnRef.current) return
-          if (Date.now() < manualUntil.current) return
-          if (!decision.cutTo || decision.action !== 'cut') {
-            setDuckedRooms((prev) => (prev.length === 0 ? prev : []))
-            return
-          }
-          // 正在录制的格子不切：用户录这一路，把它静音等于毁掉素材
-          const target = cellsRef.current.list.find((c) =>
-            String((c.channel.player && c.channel.player.roomId) || '') === String(decision.cutTo))
-          if (!target) return
-          if (isRecordingCell(target.id)) return
-          setActiveId(target.id)
-          // 压的是"除它之外的所有路"，不是"除当前焦点之外" ——
-          // 焦点和声音是两件事：用户可能把某一路放大了看，但声音仍跟着导播。
-          setDuckedRooms(cellsRef.current.list
-            .map((c) => String((c.channel.player && c.channel.player.roomId) || ''))
-            .filter((roomId) => roomId && roomId !== String(decision.cutTo)))
         }
         void tick()
         const timer = setInterval(() => { void tick() }, DIRECTOR_POLL_MS)
         return () => { alive = false; clearInterval(timer) }
       }, [visible, cols])
-
-      /**
-       * 用户点格子 = 接管。
-       *
-       * 接管窗口 90 秒：够他看到"我想听的是这个"，而不用每次导播想切时
-       * 都跟它抢鼠标。窗口过了它自己会重新开始工作 —— 不需要用户去关开关。
-       */
-      function activateCell(id, roomIdHint) {
-        setActiveId(id)
-        manualUntil.current = Date.now() + 90000
-        // 手动接管 = 这一路出声、其余全压。用户点谁就是想让谁说话。
-        if (roomIdHint) {
-          setDuckedRooms(cellsRef.current.list
-            .map((c) => String((c.channel.player && c.channel.player.roomId) || ''))
-            .filter((roomId) => roomId && roomId !== String(roomIdHint)))
-        }
-      }
-
-      function toggleDirector() {
-        const next = !directorOn
-        setDirectorOn(next)
-        writeDirectorPref(next)
-        if (!next) setDuckedRooms([])
-        // 打开时不要立刻切 —— 先让用户看到"它说现在该听哪一路"，
-        // 由他决定是否点「就听它」。自动开第一枪是这类功能最掉信任的一步。
-        setDirectorNote(next ? '已启用：先观察几轮，把该听的那一路标出来' : '已停用，所有路恢复你自己的音量')
-      }
 
       const m = gridMetrics(cells.length, cols)
       // 只有 1 格才是"全尺寸单路"；多格哪怕选「单路」(1 列) 也是竖排宫格，
@@ -3332,15 +3618,15 @@ window.__ModuleLoader__.load({
            * 开/关永远看得见（关掉之后必须能开回来，§1.4.1 的同一条教训）。
            */
           cells.length > 1 && h('button', {
-            style: directorOn
+            style: soloOn
               ? { ...S.btn, height: 26, padding: '0 8px', borderColor: 'var(--dsw-alias-brand-primary)', color: 'var(--dsw-alias-brand-primary)' }
               : { ...S.btn, height: 26, padding: '0 8px' },
-            onClick: (e) => { e.stopPropagation(); toggleDirector() },
-            'aria-pressed': directorOn ? 'true' : 'false',
-            title: directorOn
-              ? '导播台已启用：按弹幕热度把声音跟到最热闹的那一路（点任意格子可手动接管 90 秒）'
-              : '导播台已停用：点一下让它按弹幕热度自动跟播',
-          }, directorOn ? '跟播 开' : '跟播 关'),
+            onClick: (e) => { e.stopPropagation(); toggleSolo() },
+            'aria-pressed': soloOn ? 'true' : 'false',
+            title: soloOn
+              ? '现在只有焦点那一路出声。点一下恢复所有路的声音（也可以点别的格子换听哪一路）'
+              : '只留焦点那一路的声音，其余静音。点任意格子换听哪一路',
+          }, soloOn ? '只听这路' : '全部出声'),
           h('span', { style: { flex: '1 1 auto' } }),
           // 编码：统一对所有格子生效
           h('select', {
@@ -3364,10 +3650,9 @@ window.__ModuleLoader__.load({
               }, '登录'),
         ),
 
-        // ── M6：导播台的一句话说明 ──
-        // 只在开启时显示。它存在的理由是"自动切声音"必须可解释：
-        // 用户听到声音换了，得能一眼看到为什么，否则只会以为插件出 bug 了。
-        directorOn && directorNote && h('div', {
+        // ── M6：Solo 的一句话说明 ──
+        // 声音被静音了必须有可见的解释，否则用户会以为那几路坏了。
+        soloOn && h('div', {
           style: {
             flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: 6,
             padding: '2px 6px', borderRadius: 4, fontSize: 10, lineHeight: 1.35,
@@ -3376,8 +3661,14 @@ window.__ModuleLoader__.load({
             border: '1px solid var(--dsw-alias-border-l1)',
           },
         },
-          h('span', { style: { flex: '0 0 auto', color: 'var(--dsw-alias-brand-primary)' } }, '导播'),
-          h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: directorNote }, directorNote),
+          h('span', { style: { flex: '0 0 auto', color: 'var(--dsw-alias-brand-primary)' } }, '只听'),
+          h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+            (function () {
+              const cell = cells.find((c) => c.id === activeId)
+              const title = cell && cell.channel.player.room && cell.channel.player.room.title
+              return (title || activeRoomId() || '焦点那一路')
+                + (soloMutedRooms.length ? ' · 另外 ' + soloMutedRooms.length + ' 路已静音' : '')
+            })()),
         ),
 
         // ── M5：关注主播下拉栏 ──
@@ -3481,13 +3772,15 @@ window.__ModuleLoader__.load({
               key: cell.id, cell, login,
               visible: visible,
               active: cell.id === activeId,
-              onActivate: () => activateCell(cell.id, roomId),
+              onActivate: () => activateCell(cell.id),
               onClose: removeCell,
               onSendDanmaku: sendDanmaku,
               codec: codec,
               // 导播只压"不是焦点、且不是正在录"的那几路：
               // 焦点路天生该出声，录制路不能被改音量（那是正在写的素材）
-              ducked: Boolean(directorOn && roomId && duckedRooms.includes(roomId)),
+              // Solo 开着时，除焦点那一路之外全部静音。
+              // 用房间号判断而不是格 id：同一房间可能被删掉又重开，格 id 会变。
+              ducked: Boolean(soloOn && roomId && soloMutedRooms.includes(roomId)),
               onRecordingChange: setCellRecording,
             })
           }),
@@ -3772,8 +4065,10 @@ window.__ModuleLoader__.load({
         // M5.1：顶部栏在播头像
         pickLiveEntries, MAX_HEADER_AVATARS, HEADER_POLL_MS, HEADER_SLOT, HEADER_ENTRY_ID,
         takePendingRooms, requestOpenRoom, hoverLiveGroups,
+        // M7：壁纸层
+        WALLPAPER_SLOT, WALLPAPER_ENTRY_ID, WALLPAPER_MIME, WALLPAPER_EVENT, requestWallpaper,
         // M6：导播台偏好 / 出圈 / 录制的纯函数（自检钉死）
-        readDirectorPref, writeDirectorPref, DUCK_LEVEL, DIRECTOR_POLL_MS,
+        readDirectorPref, writeDirectorPref, DIRECTOR_POLL_MS,
         pickRecorderMime, formatDuration, recordingFileName, RECORDER_MIMES,
       },
       apply(ctx) {
@@ -3819,6 +4114,49 @@ window.__ModuleLoader__.load({
           ctx.slots.register(
             { name: HEADER_SLOT, id: HEADER_ENTRY_ID, order: 10 },
             makeLiveNowEntry(() => ctx.get('sidebarRight')))))
+
+        // ── 2c. 壁纸层（M7）：拖头像到对话页 → 把这一路画在 UI 背后 ──
+        //
+        // 用 `shell.overlay`（frame-wide 浮层，位于每一列之上、滚动容器之外），
+        // 再把层自己的 z-index 压到 -2，于是它落在**所有 UI 的背后**。
+        // 这是与"页面里浮一个 div"的关键差别：浮层里放的是真背景层。
+        //
+        // 注册字段是 `id`（list slot），与顶部栏入口同一个坑（M4 教训第 1 条）。
+        ctx.effect(() => ctx.slots.inject(WALLPAPER_SLOT, () =>
+          ctx.slots.register(
+            { name: WALLPAPER_SLOT, id: WALLPAPER_ENTRY_ID, order: 5 },
+            makeWallpaperLayer(() => ctx.get('theme')))))
+
+        // ── 2d. 放下：对话内容区接受拖过来的头像 ──
+        //
+        // 拖放目标要挂在对话区域上，而不是整个 document：挂 document 会把
+        // 宿主自己的附件拖放也接走（用户拖一个文件进输入框会变成"换背景"）。
+        // 这里用一个覆盖对话区的透明接收层，只在拖动进行中才出现。
+        ctx.effect(() => {
+          const onDragOver = (event) => {
+            if (!draggingRoom) return
+            // 必须 preventDefault 才允许 drop（HTML5 拖放的硬规定）
+            event.preventDefault()
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+          }
+          const onDrop = (event) => {
+            if (!draggingRoom) return
+            event.preventDefault()
+            let payload = draggingRoom
+            try {
+              const raw = event.dataTransfer && event.dataTransfer.getData(WALLPAPER_MIME)
+              if (raw) payload = JSON.parse(raw)
+            } catch { /* 用 draggingRoom 兜底 */ }
+            draggingRoom = null
+            if (payload && payload.roomId) requestWallpaper(payload)
+          }
+          window.addEventListener('dragover', onDragOver, true)
+          window.addEventListener('drop', onDrop, true)
+          return () => {
+            window.removeEventListener('dragover', onDragOver, true)
+            window.removeEventListener('drop', onDrop, true)
+          }
+        })
 
         // ── 3. 记住"用户主动关掉了"，避免之后每次加载又抢回来 ──
         ctx.effect(() => {
