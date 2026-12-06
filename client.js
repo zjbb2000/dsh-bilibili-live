@@ -454,6 +454,16 @@ window.__ModuleLoader__.load({
   backdrop-filter: blur(6px);
 }
 `
+    /**
+     * 背景正在播哪一间（房间号）。
+     *
+     * ★ 存在的理由：同一个房间"侧栏面板"和"背景"各有一条独立的流。
+     *   两条都出声就是双声道回声 —— 这是拖背景之后最容易撞的体验问题。
+     *   面板那一路据此把自己静音，把声音让给背景。
+     */
+    let wallpaperRoom = ''
+    function backgroundRoomId() { return wallpaperRoom }
+
     /** 拖动开始时的载荷（dragstart 只有 dataTransfer，塞不进对象）。 */
     let draggingRoom = null
 
@@ -730,6 +740,13 @@ window.__ModuleLoader__.load({
          * 与 `volume` 正交 —— 这正是 bug 2 之后的设计：静音不再改写音量。
          */
         soloMuted: false,
+        /**
+         * 这一路是否被浏览器的自动播放策略拦过。
+         *
+         * 被拦一次之后视频处于静音播放状态，UI 要据此显示一个**显眼的**
+         * "开声音"入口 —— 否则用户只会觉得"怎么没声音"。
+         */
+        blockedAutoplay: false,
         notes: [],
         subscribers: new Set(),
 
@@ -1035,9 +1052,30 @@ window.__ModuleLoader__.load({
             hls.on(Hls.Events.MANIFEST_PARSED, () => {
               if (gen !== player.gen) return
               player.suppressEvents = false
+              /**
+               * 自动播放被拦 → 先静音再试一次。
+               *
+               * 浏览器的自动播放策略只拦"有声音的自动播放"，静音视频是放行的。
+               * 上一版直接放弃、让用户手点，结果就是**面板里一片静止、背景更是全黑**：
+               * 用户看到的是"坏了"，而不是"需要点一下"。
+               *
+               * 所以：先带声音播；被拦就静音重试（画先出来），
+               * 并把 `blockedAutoplay` 上报给 UI —— 由 UI 给一个明确的"点一下开声音"。
+               */
               video.play().catch(() => {
-                // 自动播放被拦：让用户自己点，但要说清原因
                 player.suppressEvents = false
+                if (!player.blockedAutoplay && !video.muted) {
+                  player.blockedAutoplay = true
+                  video.muted = true
+                  // 静音重试：这一拍几乎一定成功，画面先立起来
+                  video.play().catch(() => { /* 真放不了，让下面的 paused 兜住 */ })
+                  player.emit({
+                    status: 'playing',
+                    blockedAutoplay: true,
+                    note: '浏览器拦截了自动播放，已静音播放；点画面或徽标上的🔇可开声音',
+                  })
+                  return
+                }
                 player.emit({ status: 'paused', note: '浏览器拦截了自动播放，请点画面上的播放键' })
               })
             })
@@ -1046,6 +1084,17 @@ window.__ModuleLoader__.load({
             player.suppressEvents = false
             video.src = stream.url
             video.play().catch(() => {
+              if (!player.blockedAutoplay && !video.muted) {
+                player.blockedAutoplay = true
+                video.muted = true
+                video.play().catch(() => { /* 忽略 */ })
+                player.emit({
+                  status: 'playing',
+                  blockedAutoplay: true,
+                  note: '浏览器拦截了自动播放，已静音播放；点画面或徽标上的🔇可开声音',
+                })
+                return
+              }
               player.emit({ status: 'paused', note: '浏览器拦截了自动播放，请点画面上的播放键' })
             })
           } else {
@@ -1548,7 +1597,13 @@ window.__ModuleLoader__.load({
         const channelRef = React.useRef(null)
         const layerRef = React.useRef(null)
         const scrimRef = React.useRef(null)
-        const [state, setState] = React.useState({ room: null, status: 'idle', error: '', fit: 'cover' })
+        const [state, setState] = React.useState({
+          room: null, status: 'idle', error: '', fit: 'cover',
+          /** 背景这路的音量与静音（与侧栏面板各自独立）。 */
+          volume: 0.8, muted: false,
+          /** 被浏览器自动播放策略拦过 → 徽标上给一个显眼的"开声音"。 */
+          blocked: false,
+        })
 
         /**
          * 让外壳透出背景。
@@ -1589,7 +1644,10 @@ window.__ModuleLoader__.load({
           layer.setAttribute('aria-hidden', 'true')
           const video = document.createElement('video')
           video.playsInline = true
-          video.muted = true
+          // ★ 不再默认静音。上一版把背景写成"永远静音"，又没有给开声音的入口，
+          //   用户看到的就是"背景没声音" —— 而拖一路直播当背景，本来就是要听的。
+          //   自动播放策略可能拦"带声音的自动播放"，那种情况由 play() 里的
+          //   静音重试兜住，并把状态报上来让 UI 提示"点一下开声音"。
           video.setAttribute('aria-label', '直播背景')
           layer.appendChild(video)
           document.body.appendChild(layer)
@@ -1632,22 +1690,66 @@ window.__ModuleLoader__.load({
           const channel = createChannel()
           channelRef.current = channel
           channel.player.video = video
-          // 背景是"余光"，默认静音；用户要听声音可以点面板里那一路。
-          video.muted = true
           setState((prev) => ({ ...prev, status: 'resolving', error: '' }))
           const off = channel.player.subscribe((patch) => {
             if (!alive) return
-            if (patch.status) setState((prev) => ({ ...prev, status: patch.status }))
-            if (patch.error) setState((prev) => ({ ...prev, error: String(patch.error) }))
+            setState((prev) => {
+              const next = { ...prev }
+              if (patch.status) next.status = patch.status
+              if (patch.error) next.error = String(patch.error)
+              if (patch.blockedAutoplay) { next.blocked = true; next.muted = true }
+              return next
+            })
           })
+          // 背景开始播这一间 → 面板里同一间的那一路要把声音让出来（避免双声道）
+          wallpaperRoom = String(room.roomId)
           void channel.play(String(room.roomId), 10000, 0)
           return () => {
             alive = false
+            wallpaperRoom = ''
             try { off() } catch { /* 忽略 */ }
             try { channel.stopPlayback() } catch { /* 忽略 */ }
             if (channelRef.current === channel) channelRef.current = null
           }
         }, [state.room, state.ready])
+
+        /**
+         * 把音量 / 静音状态写进背景 video。
+         *
+         * 为什么状态放在 React 里而不是直接读 video：徽标要显示当前值，
+         * 而 video 不在 React 树里、改它不会触发重渲染。两边都写一次最直白。
+         */
+        React.useEffect(() => {
+          const video = videoRef.current
+          if (!video) return
+          video.volume = Math.min(1, Math.max(0, state.volume))
+          video.muted = Boolean(state.muted)
+          // 用户主动开了声音，就不再是"被拦"状态了
+          if (!state.muted && state.blocked) setState((prev) => ({ ...prev, blocked: false }))
+        }, [state.volume, state.muted])
+
+        /**
+         * 切到有声。
+         *
+         * 这一步必须发生在**用户手势**里（点按钮），否则浏览器仍然拒绝。
+         * 所以它是按钮的直接 onClick，不做任何异步绕行。
+         */
+        function unmute() {
+          const video = videoRef.current
+          if (video) {
+            video.muted = false
+            // 音量若被上次的静音重试留在 0，给一个听得见的起点
+            if (video.volume === 0) video.volume = 0.8
+            const played = video.play()
+            if (played && typeof played.catch === 'function') played.catch(() => { /* 忽略 */ })
+          }
+          setState((prev) => ({ ...prev, muted: false, volume: prev.volume || 0.8, blocked: false }))
+        }
+
+        function toggleMute() {
+          if (state.muted) { unmute(); return }
+          setState((prev) => ({ ...prev, muted: true }))
+        }
 
         /** 接收"把这一路放成背景"的请求（来自会话标题栏头像的拖放）。 */
         React.useEffect(() => {
@@ -1681,19 +1783,50 @@ window.__ModuleLoader__.load({
         if (!state.room) return null
         const label = (state.room.uname || state.room.roomId)
           + (state.status === 'playing' ? '' : ' · ' + (STATUS_TEXT[state.status] || state.status))
+
         return h('div', { className: 'dshbw-badge' },
-          h('span', null, '背景：' + label),
-          state.error ? h('span', { style: { color: '#ffb4b4' } }, state.error) : null,
+          h('span', { style: { flex: '0 0 auto' } }, '背景：' + label),
+          state.error ? h('span', { style: { color: '#ffb4b4', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, state.error) : null,
+
+          /**
+           * 音量：喇叭 + 滑块。背景本来就是拿来听的，这一组控件不是可选项。
+           * 静音时按钮变红并写「开声音」——用户第一反应是"怎么没声音"，
+           * 这里必须一眼看得到怎么开。
+           */
           h('button', {
-            style: { ...S.btn, height: 20, padding: '0 8px', fontSize: 10 },
-            onClick: () => setState((prev) => ({ ...prev, room: null, status: 'idle', error: '' })),
-            title: '把背景关掉（直播本身还在侧栏面板里继续）',
-          }, '关闭背景'),
+            style: state.muted
+              ? { ...S.btn, height: 20, padding: '0 8px', fontSize: 10, borderColor: '#ff7a7a', color: '#ffd0d0' }
+              : { ...S.btn, height: 20, padding: '0 6px', fontSize: 10 },
+            onClick: toggleMute,
+            title: state.muted ? '背景当前静音，点一下开声音' : '静音背景',
+            'aria-label': state.muted ? '开声音' : '静音背景',
+            'aria-pressed': state.muted ? 'true' : 'false',
+          }, state.muted ? (state.blocked ? '🔇 开声音' : '🔇') : '🔊'),
+
+          h('input', {
+            type: 'range', min: 0, max: 1, step: 0.05,
+            value: String(state.volume),
+            'aria-label': '背景音量',
+            title: '背景音量',
+            onClick: (e) => e.stopPropagation(),
+            onChange: (e) => {
+              const v = Number(e.target.value)
+              setState((prev) => ({ ...prev, volume: v, muted: v === 0 ? prev.muted : false }))
+            },
+            style: { width: 72, height: 18, margin: 0, flex: '0 0 auto' },
+          }),
+
           h('button', {
             style: { ...S.btn, height: 20, padding: '0 8px', fontSize: 10 },
             onClick: () => setState((prev) => ({ ...prev, fit: prev.fit === 'cover' ? 'contain' : 'cover' })),
             title: '铺满 / 完整切换',
           }, state.fit === 'cover' ? '完整' : '铺满'),
+
+          h('button', {
+            style: { ...S.btn, height: 20, padding: '0 8px', fontSize: 10 },
+            onClick: () => setState((prev) => ({ ...prev, room: null, status: 'idle', error: '', blocked: false })),
+            title: '把背景关掉（直播本身还在侧栏面板里继续）',
+          }, '关闭背景'),
         )
       }
       return WallpaperLayer
@@ -1703,6 +1836,8 @@ window.__ModuleLoader__.load({
     const INITIAL_UI = {
       status: 'idle', mode: 'live', stream: null, room: null, error: null, note: null,
       retryable: false, hevcBlocked: false, effectiveCodec: 0,
+      // 被浏览器自动播放策略拦过（面板里要给一个"开声音"的入口）
+      blockedAutoplay: false,
       // undefined = 还没探测过
       hevcSupported: undefined,
       // 弹幕层的真实状态（Host 经 SSE 下发的，不是前端猜的）
@@ -2075,6 +2210,23 @@ window.__ModuleLoader__.load({
         player.emit({ soloMuted: shouldMute })
       }, [ducked, player])
 
+      /**
+       * 同一个房间"面板 + 背景"各有一条流 → 会**两路同时出声**（回声）。
+       *
+       * 背景是有意的另一个播放实例（面板关掉它还要继续），所以不能共享元素；
+       * 能做的只是把面板这一路静音，把声音让给背景。
+       * 用 `muted` 而不是改音量：与 Solo 一致，不碰用户的音量数值。
+       */
+      React.useEffect(() => {
+        const video = player.video
+        if (!video) return
+        const roomId = String((player && player.roomId) || '')
+        const shouldMute = Boolean(roomId) && roomId === backgroundRoomId()
+        if (video.muted === shouldMute || ducked) return
+        video.muted = shouldMute
+        player.emit({ soloMuted: shouldMute })
+      }, [ducked, player, ui.status, ui.mode])
+
       // 录制计时：只在录制时跑，停了就清（不要把定时器留成常驻开销）
       React.useEffect(() => {
         if (!rec.on) return () => {}
@@ -2334,6 +2486,38 @@ window.__ModuleLoader__.load({
 
           // 悬停时顶部信息条已经写了完整状态，左上角的小 chip 就收起来，避免叠字
           !compact && showChip && !hovered && h('div', { style: S.chip }, statusText),
+
+          /**
+           * 被浏览器拦了自动播放 → 画面在静音播，给一颗显眼的「开声音」。
+           *
+           * 这是 M8 的修复点：静音重试让画面先出来是对的，但**必须**同时告诉
+           * 用户"不是坏了，点这里开声音"，否则用户只会觉得插件没声音。
+           * 点击本身就在用户手势里，能真正解除静音。
+           */
+          !compact && ui.blockedAutoplay && playing && h('button', {
+            style: {
+              position: 'absolute', left: '50%', top: 8, transform: 'translateX(-50%)', zIndex: 4,
+              height: 24, padding: '0 12px', borderRadius: 999, cursor: 'pointer',
+              border: '1px solid rgba(255,255,255,.7)',
+              background: 'rgba(180,20,30,.86)', color: '#fff',
+              font: '600 11px/1 system-ui, -apple-system, sans-serif',
+              pointerEvents: 'auto',
+            },
+            onClick: (e) => {
+              e.stopPropagation()
+              const v = player.video
+              if (v) {
+                v.muted = false
+                if (v.volume === 0) v.volume = player.volume || 0.8
+                const r = v.play()
+                if (r && typeof r.catch === 'function') r.catch(() => { /* 忽略 */ })
+              }
+              player.blockedAutoplay = false
+              player.emit({ blockedAutoplay: false, muted: false })
+            },
+            title: '浏览器拦截了自动播放，这一路现在是静音播放',
+            'aria-label': '开声音',
+          }, '🔇 点这里开声音'),
 
           /**
            * ── M6：出圈与录制（画面左下角一排小按钮）──

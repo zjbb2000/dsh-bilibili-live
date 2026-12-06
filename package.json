@@ -1,6 +1,6 @@
 {
   "name": "dsh-bilibili-live",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "type": "module",
   "description": "Bilibili live panel for DeepSeek Harness: dockable live rooms, realtime danmaku, up to 9 channels in one tab grid, followed-streamers monitoring, drag-to-wallpaper backgrounds, system picture-in-picture and local recording.",
   "keywords": [

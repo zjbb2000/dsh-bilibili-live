@@ -574,8 +574,33 @@ console.log('M7：拖头像到对话页当背景（静态契约 + 注册行为�
   check('有遮罩层压暗四周（保证对话文字可读）',
     /\.dshbw-scrim/.test(source) && /radial-gradient/.test(source))
   check('铺满 / 完整两种模式', /object-fit: cover/.test(source) && /object-fit: contain/.test(source))
-  check('背景默认静音（背景是余光，不该突然出声）',
-    /video\.muted = true/.test(source), '没有设置 muted')
+  // ★ M8：背景**必须**默认有声。上一版把它写成永远静音、又不给开声音的入口，
+  //   用户看到的就是"背景没声音" —— 拖一路直播当背景本来就是要听的。
+  // 只禁止"建节点/起播时就把背景钉死成静音"；自动播放被拦后的静音重试是允许的
+  check('背景不默认静音（拖来当背景就是要听它）',
+    !/video\.playsInline = true\s*\n\s*video\.muted = true/.test(source) &&
+    !/channel\.player\.video = video\s*\n\s*video\.muted = true/.test(source),
+    '背景又被强制静音了')
+  check('背景有音量滑块与静音开关（不是"只能听"或"只能静音"）',
+    /'aria-label': '背景音量'/.test(source) && /function toggleMute\(/.test(source))
+  check('开声音发生在用户手势里（否则浏览器仍然拒绝）',
+    /function unmute\(\)/.test(source) && /onClick: toggleMute/.test(source))
+
+  // 自动播放被拦时的回退：静音先出画面，但必须同时给"开声音"的入口
+  check('自动播放被拦 → 静音重试（画面先出来，而不是干等着）',
+    /player\.blockedAutoplay = true/.test(source) && /已静音播放/.test(source))
+  check('被拦之后面板里有显眼的「开声音」按钮',
+    /点这里开声音/.test(source))
+  check('被拦状态报给 UI（不是只写在注释里）',
+    /blockedAutoplay: true/.test(source) && /blockedAutoplay: false/.test(source))
+
+  // ── 回声：同一房间"面板 + 背景"各一条流，不能两路同时出声 ──
+  check('背景会记录自己在播哪一间（供面板让出声音）',
+    /wallpaperRoom = String\(room\.roomId\)/.test(source))
+  check('关闭背景时把记录清掉（否则面板会一直静音着）',
+    /wallpaperRoom = ''/.test(source))
+  check('面板里同一房间的那一路会静音，把声音让给背景',
+    /roomId === backgroundRoomId\(\)/.test(source))
   check('背景层自己取流，不借用面板里的 <video>（面板关掉背景也能活）',
     /function makeWallpaperLayer/.test(source) && /createChannel\(\)/.test(source))
   check('背景层自己建 <video>（不复用面板节点，避免被卸载带走）',

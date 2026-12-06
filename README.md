@@ -36,8 +36,10 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
 - **Drag an avatar onto the conversation.** Dropping a live streamer avatar from the session
   header onto the chat area plays that room behind the whole interface, like a wallpaper: the
   sidebar and composer become translucent and a radial scrim keeps the centre readable. A
-  permanent badge offers `关闭背景` and a cover/contain toggle. This room starts muted — it is
-  something you glance at.
+  permanent badge offers `关闭背景`, a volume slider and a mute toggle. The room **plays with
+  sound**, because a live stream you deliberately dragged in is something you want to hear. If
+  the browser blocks autoplay with audio, the picture starts muted instead and the badge turns
+  into a red `🔇 开声音` button — clicking it unmutes inside a user gesture.
 - **Pop out, or keep it.** Any cell can go into the system picture-in-picture window, which
   keeps playing while you are in another application — not a floating element inside the page.
   The same cell can be saved to a local file with the browser's own encoder: no ffmpeg, no
@@ -98,7 +100,9 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
   itself on unmount (covered by a self-check).
 - **The background and the sidebar panel each open their own stream.** The same room is decoded
   twice, so bandwidth and decoding both double. The background keeps playing after the panel is
-  closed, which is the deliberate trade.
+  closed, which is the deliberate trade. To avoid double audio, while the background plays a room
+  the panel's cell for that same room is muted automatically (via `muted`, never by changing the
+  volume you set).
 - **Not affiliated with Bilibili.** This is an unofficial fan tool. It reads public pages with
   your own logged-in account and does not redistribute broadcasts. Recordings are for your own
   use.
