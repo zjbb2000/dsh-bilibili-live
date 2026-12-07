@@ -41,10 +41,6 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
   sound**, because a live stream you deliberately dragged in is something you want to hear. If
   the browser blocks autoplay with audio, the picture starts muted instead and the badge turns
   into a red `🔇 开声音` button — clicking it unmutes inside a user gesture.
-- **Pop out, or keep it.** Any cell can go into the system picture-in-picture window, which
-  keeps playing while you are in another application — not a floating element inside the page.
-  The same cell can be saved to a local file with the browser's own encoder: no ffmpeg, no
-  dependency, one button, MP4 where the browser can and WebM otherwise.
 - **The agent can see the panel.** Two tools read and drive what is on screen:
   `bili_panel_watch` reports which rooms are open and how lively each of them is,
   `bili_panel_cut` asks the panel to move its focus. They read the live UI state rather than
@@ -70,9 +66,7 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
 5. With more than one cell open, `一键静音` mutes every room at once; click it again to restore
    them. To hear a single room, use that cell's own controls.
 6. Drag the narrow handle at the top of a cell to reorder the grid.
-7. The two small buttons at the lower left of a playing cell pop it out to picture-in-picture
-   and start or stop a local recording.
-8. Drag a streamer avatar from the session header onto the conversation to use that room as a
+7. Drag a streamer avatar from the session header onto the conversation to use that room as a
    background.
 
 ## Requirements and limitations
@@ -88,13 +82,6 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
   only produces replay videos when the streamer allows it. Replay playback has no danmaku.
 - **Bilibili can change or throttle its endpoints.** Search and follow requests can be rejected by
   Bilibili's anti-abuse checks; when that happens the panel says so instead of failing silently.
-- **Recording is "this segment, right now" — nothing more.** It captures the decoded picture
-  the browser is already drawing, so it stops when playback stops, it cannot recover a dropped
-  stream, and it does not merge a recording that was interrupted. Recordings go to your
-  Downloads folder through the browser; there is no "save as" dialog and no library view.
-  Rooms whose codec the browser cannot decode cannot be recorded.
-- **Picture-in-picture depends on the browser.** Safari and current Chromium have it; where it is
-  missing the button does not appear instead of failing when pressed.
 - **The background layer mounts on `document.body`.** It has to: the host's overlay container
   carries `z-index:20` with `position:absolute`, which creates a stacking context, so a negative
   z-index placed inside it cannot reach behind the UI and would cover the entire interface
@@ -106,8 +93,7 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
   the panel's cell for that same room is muted automatically (via `muted`, never by changing the
   volume you set).
 - **Not affiliated with Bilibili.** This is an unofficial fan tool. It reads public pages with
-  your own logged-in account and does not redistribute broadcasts. Recordings are for your own
-  use.
+  your own logged-in account and does not redistribute broadcasts.
 
 ## Which plugins it coexists with
 

@@ -262,18 +262,6 @@ window.__ModuleLoader__.load({
         font: '13px/1 system-ui, -apple-system, sans-serif',
         pointerEvents: 'auto',
       },
-      /**
-       * 画面左下角的小按钮（画中画 / 录制）。
-       * 和画质按钮同一套视觉语言：半透明黑底、细白边、11px —— 压在画面上不抢戏。
-       */
-      cellMiniBtn: {
-        height: 22, minWidth: 22, boxSizing: 'border-box',
-        padding: '0 6px', borderRadius: 999, cursor: 'pointer',
-        border: '1px solid rgba(255,255,255,.35)',
-        background: 'rgba(0,0,0,.62)', color: '#fff',
-        font: '11px/1 system-ui, -apple-system, sans-serif',
-        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-      },
       /** 面板打开时按钮变成「收起」态：更醒目，且始终浮在面板之上。 */
       cellMenuBtnOpen: {
         position: 'absolute', top: 4, right: 4, zIndex: 6,
@@ -467,7 +455,7 @@ window.__ModuleLoader__.load({
     /** 拖动开始时的载荷（dragstart 只有 dataTransfer，塞不进对象）。 */
     let draggingRoom = null
 
-    // ─────────────── 面板同步 / 出圈 / 录制（模块级，所有路共享） ───────────────
+    // ─────────────── 面板同步（模块级，所有路共享） ───────────────
 
     /**
      * 面板同步间隔（上报给 Host，供模型工具读）。
@@ -477,93 +465,6 @@ window.__ModuleLoader__.load({
      * 这是更安全的缺省：用户不会因为上次静音过就以为插件坏了）。
      */
     const DIRECTOR_POLL_MS = 5000
-
-    /**
-     * 挑一个本机能录的容器。
-     *
-     * 优先 MP4：Safari / 新版 Chromium 都支持，导出的文件可以直接拖进剪辑软件。
-     * WebM 是跨平台基线（Chromium / Electron 一直支持）。
-     * 不支持 MediaRecorder 时返回空串 —— 调用方据此把按钮整个隐藏，
-     * 而不是让用户点一下才发现"这台机器录不了"。
-     */
-    const RECORDER_MIMES = [
-      'video/mp4;codecs=avc1.42E01E',
-      'video/mp4',
-      'video/webm;codecs=vp9',
-      'video/webm;codecs=vp8',
-      'video/webm',
-    ]
-    let recorderMimeCache
-    function pickRecorderMime() {
-      if (recorderMimeCache !== undefined) return recorderMimeCache
-      recorderMimeCache = ''
-      if (typeof window.MediaRecorder !== 'function') return recorderMimeCache
-      const canType = typeof window.MediaRecorder.isTypeSupported === 'function'
-      for (const mime of RECORDER_MIMES) {
-        if (!canType || window.MediaRecorder.isTypeSupported(mime)) {
-          recorderMimeCache = mime
-          break
-        }
-      }
-      return recorderMimeCache
-    }
-
-    /** 录制时长文案（mm:ss）。 */
-    function formatDuration(ms) {
-      const total = Math.max(0, Math.floor(ms / 1000))
-      const mm = String(Math.floor(total / 60)).padStart(2, '0')
-      const ss = String(total % 60).padStart(2, '0')
-      return mm + ':' + ss
-    }
-
-    /**
-     * 从 `<video>` 抓一条可录的流。
-     *
-     * `captureStream()` 是浏览器的原生能力，**不需要 ffmpeg**——这也是
-     * 本插件与"专业录制插件"的分工所在：它们录得全（断流续录、多格式、烧字幕），
-     * 我们只负责"我现在看到的这一段，顺手存下来"，代价必须是零依赖、一键。
-     *
-     * 注意 `captureStream()` 在 MSE（hls.js）下可用，但**必须已经有画面**：
-     * 视频还没 readyState 时拿到的是无轨道的流，录出来是 0 字节。
-     */
-    function captureVideoStream(video) {
-      if (!video) return null
-      const fn = video.captureStream || video.mozCaptureStream
-      if (typeof fn !== 'function') return null
-      try {
-        const stream = fn.call(video)
-        if (!stream || stream.getVideoTracks().length === 0) return null
-        return stream
-      } catch {
-        return null
-      }
-    }
-
-    /** 文件名：房间名 + 时间，去掉文件系统不接受的字符。 */
-    function recordingFileName(label, ext) {
-      const safe = String(label || 'bili-live').replace(/[\\/:*?"<>|]/g, '_').slice(0, 60)
-      const now = new Date()
-      const stamp = now.getFullYear()
-        + String(now.getMonth() + 1).padStart(2, '0')
-        + String(now.getDate()).padStart(2, '0')
-        + '-' + String(now.getHours()).padStart(2, '0')
-        + String(now.getMinutes()).padStart(2, '0')
-      return safe + '-' + stamp + '.' + ext
-    }
-
-    /** 触发一次浏览器下载。没有 File System Access 时不强求"另存为"。 */
-    function downloadBlob(blob, name) {
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = name
-      a.rel = 'noopener'
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      // 立刻 revoke 会让某些浏览器来不及取数据，给 10 秒余量
-      setTimeout(() => { try { URL.revokeObjectURL(url) } catch { /* 忽略 */ } }, 10000)
-    }
 
     // ─────────────── 弹幕：常量与纯函数（所有路共享） ───────────────
     /**
@@ -1971,15 +1872,6 @@ window.__ModuleLoader__.load({
       /** 紧凑模式下「⋯」点开的面板 */
       const [panelOpen, setPanelOpen] = React.useState(false)
       /**
-       * 这一路的录制状态（M6）。
-       *
-       * 录制是**每路各自**的：录哪一路是用户此刻的决定，不该是全局开关。
-       * `recorderRef` 存真正的 MediaRecorder 实例（不参与渲染），
-       * state 只留展示需要的三样东西。
-       */
-      const recorderRef = React.useRef(null)
-      const [rec, setRec] = React.useState({ on: false, startedAt: 0, elapsed: 0, error: '', name: '' })
-      /**
        * 画面悬停（用户 2026-12-03：信息条移到画面顶部黑色区域，
        * 鼠标悬停播放器时才出现，其他时候隐藏 —— 否则会挡住原生控制条的
        * 音量/全屏/菜单按钮）。
@@ -2055,12 +1947,6 @@ window.__ModuleLoader__.load({
           }
           dm.disconnectDanmaku()
           dm.detachDanmaku()
-          // 卸载时把录制收尾，否则 MediaRecorder 会挂在一个已经没有画面的 video 上，
-          // 既不产出也不释放（用户关掉一路后 CPU 一直有个编码器在转）
-          if (recorderRef.current) {
-            try { recorderRef.current.stop() } catch { /* 忽略 */ }
-            recorderRef.current = null
-          }
           channel.stopPlayback()
           player.video = null
         }
@@ -2148,79 +2034,6 @@ window.__ModuleLoader__.load({
       }, [cell.pendingPlay])
 
       /**
-       * 开始录这一路。
-       *
-       * 三条取舍：
-       *   1. **只用浏览器原生能力**（captureStream + MediaRecorder），不引 ffmpeg、
-       *      不写 .part、不做断流续录 —— 那是专业录制插件的地盘，我们的价值是
-       *      "看到值得留的一段，两下就存下来"。
-       *   2. **必须已经有画面**：MSE 还没起来时 captureStream 给的是空轨道，
-       *      录出来是 0 字节文件。这里先拦一道，明确告诉用户"先让它播起来"。
-       *   3. 录制期间**不跟着导播切焦点**：用户正在录这一路，把它静音或切走
-       *      等于毁掉这段素材。这条由父级的导播在 commit 前检查。
-       */
-      function onStartRecord() {
-        if (recorderRef.current) return
-        const video = player.video
-        if (!video || video.readyState < 2) {
-          setRec({ on: false, startedAt: 0, elapsed: 0, error: '画面还没出来，先等它播起来再录', name: '' })
-          return
-        }
-        const mime = pickRecorderMime()
-        if (!mime) {
-          setRec({ on: false, startedAt: 0, elapsed: 0, error: '这台机器的浏览器不支持录制（MediaRecorder 不可用）', name: '' })
-          return
-        }
-        const stream = captureVideoStream(video)
-        if (!stream) {
-          setRec({ on: false, startedAt: 0, elapsed: 0, error: '这一路取不到可录的画面流（浏览器未实现 captureStream）', name: '' })
-          return
-        }
-        let recorder
-        try {
-          recorder = new window.MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4000000 })
-        } catch (e) {
-          setRec({ on: false, startedAt: 0, elapsed: 0, error: '录制器创建失败：' + String((e && e.message) || e), name: '' })
-          return
-        }
-        const chunks = []
-        recorder.ondataavailable = (event) => {
-          if (event && event.data && event.data.size > 0) chunks.push(event.data)
-        }
-        recorder.onstop = () => {
-          recorderRef.current = null
-          // 一段都没拿到 = 录了个空文件，别往用户硬盘里丢 0 字节
-          if (chunks.length === 0) {
-            setRec({ on: false, startedAt: 0, elapsed: 0, error: '没有录到任何内容（画面可能一直没解码）', name: '' })
-            return
-          }
-          const ext = mime.startsWith('video/mp4') ? 'mp4' : 'webm'
-          const name = recordingFileName((ui.room && ui.room.title) || player.roomId, ext)
-          try {
-            downloadBlob(new Blob(chunks, { type: mime.split(';')[0] }), name)
-            setRec({ on: false, startedAt: 0, elapsed: 0, error: '', name })
-          } catch (e) {
-            setRec({ on: false, startedAt: 0, elapsed: 0, error: '保存失败：' + String((e && e.message) || e), name: '' })
-          }
-          // 录完把这一路的流轨道关掉，否则 Chromium 会一直保留编码器
-          for (const track of stream.getTracks()) {
-            try { track.stop() } catch { /* 忽略 */ }
-          }
-        }
-        recorderRef.current = recorder
-        recorder.start(1000)
-        setRec({ on: true, startedAt: Date.now(), elapsed: 0, error: '', name: '' })
-      }
-
-      function onStopRecord() {
-        const recorder = recorderRef.current
-        if (!recorder) return
-        try { recorder.stop() } catch (e) {
-          setRec((prev) => ({ ...prev, error: '停止录制失败：' + String((e && e.message) || e) }))
-        }
-      }
-
-      /**
        * 应用 Solo 的静音决定（M6，**修掉 bug 2 之后的样子**）。
        *
        * 上一版在这里乘 `DUCK_LEVEL` 写 `video.volume`，于是：
@@ -2259,51 +2072,7 @@ window.__ModuleLoader__.load({
         player.emit({ soloMuted: shouldMute })
       }, [ducked, player, ui.status, ui.mode])
 
-      // 录制计时：只在录制时跑，停了就清（不要把定时器留成常驻开销）
-      React.useEffect(() => {
-        if (!rec.on) return () => {}
-        const timer = setInterval(() => {
-          setRec((prev) => (prev.on ? { ...prev, elapsed: Date.now() - prev.startedAt } : prev))
-        }, 1000)
-        return () => clearInterval(timer)
-      }, [rec.on])
-
-      // 录制状态只在这一格内部用（不再向容器上报：那个消费方是已删除的 Solo）。
-
-      /**
-       * 弹出系统级画中画（M6）。
-       *
-       * 与"面板里塞一个悬浮 div"的本质区别：PiP 是**浏览器的窗口**，
-       * 切到别的应用、把 DSH 最小化，它也照样在看。这正是
-       * 「边写代码边挂一路直播」这个场景真正需要的东西 ——
-       * 而 wallpeper / 小窗类插件只能留在 DSH 页面里。
-       *
-       * 平台约束写明白：Safari 与新版 Chromium 有；Firefox 只有画中画不认 API。
-       * 没有就不显示按钮，而不是点了报错。
-       */
-      function onTogglePip() {
-        const video = player.video
-        if (!video) return
-        try {
-          if (document.pictureInPictureElement === video) {
-            void document.exitPictureInPicture()
-            return
-          }
-          const request = video.requestPictureInPicture
-          if (typeof request !== 'function') {
-            setRec((prev) => ({ ...prev, error: '这个浏览器不支持画中画' }))
-            return
-          }
-          void request.call(video).catch((e) => {
-            setRec((prev) => ({ ...prev, error: '画中画失败：' + String((e && e.message) || e) }))
-          })
-        } catch (e) {
-          setRec((prev) => ({ ...prev, error: '画中画失败：' + String((e && e.message) || e) }))
-        }
-      }
-
       function onStop() {
-        if (recorderRef.current) onStopRecord()
         dm.disconnectDanmaku()
         danmaku.clear()
         channel.stopPlayback()
@@ -2618,51 +2387,6 @@ window.__ModuleLoader__.load({
             'aria-label': '开声音',
           }, '🔇 点这里开声音'),
 
-          /**
-           * ── M6：出圈与录制（画面左下角一排小按钮）──
-           *
-           * 位置选左下、底边抬 44px：`<video controls>` 的控制条约占底部 40px，
-           * 这一排正好贴在它上方，既不挡原生按钮，也不挡右上角的画质/弹幕开关。
-           * 只在**已经有画面**时出现（status 为 playing/buffering/paused），
-           * 取流中或未开播时没有可录的东西，摆在那里只会让人白点一下。
-           */
-          !compact && playing && h('div', {
-            style: {
-              position: 'absolute', left: 8, bottom: 44, zIndex: 3,
-              display: 'flex', alignItems: 'center', gap: 4,
-              pointerEvents: 'auto',
-            },
-            onClick: (e) => e.stopPropagation(),
-          },
-            typeof document !== 'undefined' && document.pictureInPictureEnabled !== false
-              && typeof (player.video && player.video.requestPictureInPicture) === 'function'
-              ? h('button', {
-                  style: S.cellMiniBtn,
-                  onClick: onTogglePip,
-                  title: '把这一路弹到系统画中画窗口（切到别的应用也继续看）',
-                  'aria-label': '画中画',
-                }, '⧉')
-              : null,
-            pickRecorderMime()
-              ? h('button', {
-                  style: rec.on
-                    ? { ...S.cellMiniBtn, background: 'rgba(190,30,40,.9)', color: '#fff', borderColor: 'rgba(255,255,255,.6)' }
-                    : S.cellMiniBtn,
-                  onClick: rec.on ? onStopRecord : onStartRecord,
-                  title: rec.on ? '停止录制并保存' : '录下这一路（浏览器原生，直接存成本地文件）',
-                  'aria-label': rec.on ? '停止录制' : '开始录制',
-                }, rec.on ? '■ ' + formatDuration(rec.elapsed) : '●')
-              : null,
-          ),
-          !compact && rec.error && h('div', {
-            style: {
-              position: 'absolute', left: 8, bottom: 68, zIndex: 4,
-              maxWidth: '70%', padding: '2px 6px', borderRadius: 3,
-              background: 'rgba(0,0,0,.72)', color: '#ffb4b4', fontSize: 10, lineHeight: 1.35,
-            },
-            role: 'alert',
-          }, rec.error),
-
           // 阻塞态遮罩（取流中 / 出错 / 未开播）
           blocking && h('div', { style: S.overlay },
             h('div', { style: S.overlayCard },
@@ -2880,23 +2604,6 @@ window.__ModuleLoader__.load({
               : h('div', { style: { color: 'rgba(255,255,255,.5)', fontSize: 9 } }, '登录后可发弹幕'),
             dmSendError && h('div', { style: { color: '#ffb4b4', fontSize: 9, lineHeight: 1.3 } }, dmSendError),
 
-            // 出圈 / 录制（紧凑模式里同样要给：9 路时这才是最常用的两个动作）
-            h('div', { style: { display: 'flex', gap: 3 } },
-              h('button', {
-                style: { ...S.btn, flex: '1 1 0', height: 20, padding: '0 4px', fontSize: 10 },
-                onClick: (e) => { e.stopPropagation(); onTogglePip() },
-                disabled: !(player.video && typeof player.video.requestPictureInPicture === 'function'),
-              }, '画中画'),
-              pickRecorderMime()
-                ? h('button', {
-                    style: rec.on
-                      ? { ...S.btn, flex: '1 1 0', height: 20, padding: '0 4px', fontSize: 10, borderColor: 'var(--dsw-alias-state-error-primary)', color: 'var(--dsw-alias-state-error-primary)' }
-                      : { ...S.btn, flex: '1 1 0', height: 20, padding: '0 4px', fontSize: 10 },
-                    onClick: (e) => { e.stopPropagation(); if (rec.on) onStopRecord(); else onStartRecord() },
-                  }, rec.on ? '■ ' + formatDuration(rec.elapsed) : '● 录制')
-                : h('span', { style: { flex: '1 1 0', fontSize: 9, color: 'rgba(255,255,255,.45)' } }, '不支持录制'),
-            ),
-            rec.error && h('div', { style: { color: '#ffb4b4', fontSize: 9, lineHeight: 1.3 } }, rec.error),
           ),
         ),
       )
@@ -4319,9 +4026,8 @@ window.__ModuleLoader__.load({
         takePendingRooms, requestOpenRoom, hoverLiveGroups,
         // M7：壁纸层
         WALLPAPER_SLOT, WALLPAPER_ENTRY_ID, WALLPAPER_MIME, WALLPAPER_EVENT, requestWallpaper,
-        // M6：导播台偏好 / 出圈 / 录制的纯函数（自检钉死）
+        // 面板同步间隔（自检钉死）
         DIRECTOR_POLL_MS,
-        pickRecorderMime, formatDuration, recordingFileName, RECORDER_MIMES,
       },
       apply(ctx) {
         // ── 1. 注册 tab 类型 ──

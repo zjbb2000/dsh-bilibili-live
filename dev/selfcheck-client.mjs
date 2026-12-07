@@ -505,12 +505,9 @@ console.log('M5.3：点主播优先复用空闲播放器 + 直接起播（纯函
   check('同一格再次点播会换 token（能重新起播）', cell.pendingPlay.token > t1 && cell.pendingPlay.roomId === '5440')
 }
 
-console.log('M9：一键静音 / 出圈 / 录制（纯函数与静态契约）')
+console.log('M9：一键静音（纯函数与静态契约）')
 {
-  const {
-    DIRECTOR_POLL_MS,
-    pickRecorderMime, formatDuration, recordingFileName,
-  } = mod.__test__
+  const { DIRECTOR_POLL_MS } = mod.__test__
   const source = readFileSync(CLIENT, 'utf8')
 
   check('面板同步 5 秒一次', DIRECTOR_POLL_MS === 5000)
@@ -555,27 +552,20 @@ console.log('M9：一键静音 / 出圈 / 录制（纯函数与静态契约）')
   check('拖音量会顺手取消静音（否则拖了没声音）',
     /next > 0 && player\.video\.muted/.test(source))
 
-  // ── 录制：不支持时必须能优雅退场 ──
-  check('本机无 MediaRecorder 时挑不到 mime（按钮据此隐藏）', pickRecorderMime() === '')
-  check('mime 候选里有 webm 兜底（跨平台基线）',
-    mod.__test__.RECORDER_MIMES.some((m) => m.startsWith('video/webm')))
-  check('时长格式化 mm:ss', formatDuration(0) === '00:00' && formatDuration(65000) === '01:05')
-  check('时长不为负数', formatDuration(-5) === '00:00')
-  const name = recordingFileName('测试 房间/a:b', 'mp4')
-  check('文件名去掉非法字符', !/[\\/:*?"<>|]/.test(name.replace(/\.mp4$/, '')), name)
-  check('文件名带扩展名与时间戳', /\.mp4$/.test(name) && /-\d{8}-\d{4}\.mp4$/.test(name), name)
+  // ── 一期上线不带画中画 / 录制：代码与按钮都必须彻底删掉 ──
+  // 这类功能"藏起来"是不够的：只要残留一个按钮或一段 MediaRecorder 代码，
+  // 用户就会点到、或者在某些浏览器上触发权限提示。必须是_zero reference_。
+  check('没有画中画按钮与 API 调用',
+    !/画中画/.test(source) && !/PictureInPicture/.test(source) && !/cellMiniBtn/.test(source))
+  check('没有录制按钮与 MediaRecorder 代码',
+    !/录制/.test(source) && !/MediaRecorder/.test(source) && !/captureStream/.test(source))
+  check('没有录制辅助函数（formatDuration / recordingFileName / downloadBlob）',
+    !/formatDuration/.test(source) && !/recordingFileName/.test(source) && !/downloadBlob/.test(source))
+  check('没有残留的 rec state / recorderRef',
+    !/\brec\b/.test(source.replace(/^\s*\*.*$/gm, '')) && !/recorderRef/.test(source))
+  check('没有遗留的录制相关 __test__ 导出',
+    !('pickRecorderMime' in mod.__test__) && !('RECORDER_MIMES' in mod.__test__))
 
-  // ── 静态契约：这几条一旦回退，功能就静默失效 ──
-  check('采集走浏览器原生 captureStream（没有可执行地调用 ffmpeg）',
-    /captureStream/.test(source) &&
-    !/(spawn|execFile|execSync|require)\([^)]*ffmpeg/i.test(source))
-  check('录制用 MediaRecorder 且按秒切片', /new window\.MediaRecorder/.test(source) && /recorder\.start\(1000\)/.test(source))
-  check('录制前检查 readyState（没画面录出来是 0 字节）', /readyState < 2/.test(source))
-  check('录完释放轨道（否则编码器常驻）', /\.getTracks\(\)\)[\s\S]{0,120}track\.stop\(\)/.test(source))
-  check('画中画走系统 API 而不是假浮窗',
-    /requestPictureInPicture/.test(source) && /exitPictureInPicture/.test(source))
-  check('没有画中画能力时按钮不出现', /requestPictureInPicture\) === 'function'/.test(source))
-  check('Solo 只在多路时出现（单路没有"听谁"的问题）', /cells\.length > 1 && h\('button'/.test(source))
   check('面板不可见时不同步（与弹幕同一纪律）',
     /if \(!visible\) return \(\) => \{\}[\s\S]{0,400}visibilityState === 'hidden'/.test(source))
   // 焦点只影响高亮与发弹幕框，不再联动声音
