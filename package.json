@@ -1,8 +1,8 @@
 {
   "name": "dsh-bilibili-live",
-  "version": "1.3.1",
+  "version": "1.5.1",
   "type": "module",
-  "description": "Bilibili live panel for DeepSeek Harness: dockable live rooms, realtime danmaku, up to 9 channels in one tab grid, followed-streamers monitoring, drag-to-wallpaper backgrounds and one-click mute.",
+  "description": "Bilibili live panel for DeepSeek Harness: dockable live rooms, realtime danmaku, up to 9 channels in one tab grid, drag a cell or an avatar onto the conversation to float it or use it as a wallpaper, followed-streamers monitoring, one-click mute.",
   "keywords": [
     "dsh",
     "deepseek-harness",
@@ -26,6 +26,11 @@
     "node": "^22.19.0 || >=24.0.0",
     "dsh": ">=0.2.2-rc.5"
   },
+  "scripts": {
+    "check": "node dev/selfcheck-bili.mjs && node dev/selfcheck-http.mjs && node dev/selfcheck-client.mjs && node dev/selfcheck-danmaku.mjs && node dev/selfcheck-hub.mjs && node dev/selfcheck-director.mjs",
+    "pack": "pnpm pack",
+    "release:target": "node scripts/set-release-target.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -46,6 +51,7 @@
     "assets",
     "README.md",
     "README.zh.md",
+    "CHANGELOG.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ],

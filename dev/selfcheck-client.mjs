@@ -182,20 +182,27 @@ check('title 的 key 等于 definition.id', titleReg && titleReg.key === def.id,
 // M7 收窄了这条禁令：shell.overlay 现在**允许且仅允许**壁纸层一个注册。
 //   它和"浮动按钮"是两回事 —— 壁纸是 z-index 为负的背景层，不占位、不吃事件、
 //   不提供第二个入口。所以断言从"不许有任何注册"改成"只许壁纸层这一个"。
+//
+// M12 再放宽一格：浮动小窗（用户 2026-12-08 要求"窗口可以拖到对话页"）
+//   与壁纸是**相反方向**的两层，必须分开注册（浮窗要浮在 UI 之上、可点）。
+//   所以 shell.overlay 现在恰好两个注册：wallpaper + float，且各自 id 带包名。
 const overlayRegs = log.slotRegistrations.filter((r) => r.name === 'shell.overlay')
-check('M7：shell.overlay 只有一个注册（壁纸层）', overlayRegs.length === 1,
+check('M12：shell.overlay 恰好两个注册（壁纸层 + 浮窗层）', overlayRegs.length === 2,
   JSON.stringify(overlayRegs.map((r) => r.id)))
-check('M7：那个注册就是壁纸层，且用 id 不是 key',
-  overlayRegs[0] && overlayRegs[0].id === PKG.name + '.wallpaper' && overlayRegs[0].key === undefined,
-  JSON.stringify(overlayRegs[0]))
+check('M7：壁纸层仍用 id 不是 key',
+  overlayRegs.some((r) => r.id === PKG.name + '.wallpaper' && r.key === undefined),
+  JSON.stringify(overlayRegs))
+check('M12：浮窗层用独立 id（不与壁纸混成一个注册）',
+  overlayRegs.some((r) => r.id === PKG.name + '.float' && r.key === undefined),
+  JSON.stringify(overlayRegs))
 const headerReg = log.slotRegistrations.find((r) => r.name === 'conversation.session.header.utilities')
 check('M5.1：注册了顶部栏入口（conversation.session.header.utilities）', headerReg !== undefined)
 check('M5.1：顶部栏入口是 list slot，注册用 id 不是 key',
   headerReg && typeof headerReg.id === 'string' && headerReg.id === PKG.name + '.live-now' &&
   headerReg.key === undefined, JSON.stringify(headerReg))
-// body + title + 顶部栏 + 壁纸层。数量钉死，防止以后又悄悄多出第五个。
-check('slot 注册恰好 body/title/顶部栏/壁纸四处',
-  log.slotRegistrations.length === 4, String(log.slotRegistrations.length))
+// body + title + 顶部栏 + 壁纸层 + 浮窗层。数量钉死，防止以后又悄悄多出第六个。
+check('slot 注册恰好 body/title/顶部栏/壁纸/浮窗五处',
+  log.slotRegistrations.length === 5, String(log.slotRegistrations.length))
 
 // ★「面板一片空白」回归点：body 必须挂在本地 ErrorBoundary 后面，
 // 否则任何渲染错误冒泡到宿主 SlotErrorBoundary 都会被 abdicate 成空白 deadCell。
@@ -433,10 +440,15 @@ console.log('M9 拖拽排序（moveItem 纯函数）')
     /s\.list = next[\s\S]{0,200}setCells\(next\)/.test(source))
   check('key 仍是 cell.id（不是 index，否则重排会重挂组件）',
     /key: cell\.id/.test(source))
-  check('只有多路时给拖拽把手（单路没什么可排）',
-    /draggable: cells\.length > 1/.test(source))
+  // ★ M12 反转：单路**也要**有同一条拖动条（用户 2026-12-08 明确要求"与多路同步"）。
+  //   单路时它的意义是"拖到对话页变小窗"，所以它不再由 cells.length 决定。
+  check('M12：单路与多路都有同一条拖动条（不再只在多路时出现）',
+    /draggable: true,/.test(source) &&
+    !/draggable: cells\.length > 1/.test(source))
+  check('M12：单路不做排序落点（reorderable 由格数决定）',
+    /reorderable: cells\.length > 1/.test(source))
   check('把手与落点分开：只有把手发起拖动，整格接受落点',
-    /draggable: true/.test(source) && /onDragOver: draggable/.test(source))
+    /draggable: true/.test(source) && /onDragOver: draggable && reorderable/.test(source))
   check('拖拽时格子半透明、落点高亮',
     /opacity: dragging \? 0\.55 : 1/.test(source) && /dropTarget/.test(source))
 }
@@ -628,8 +640,12 @@ console.log('M7：拖头像到对话页当背景（静态契约 + 注册行为�
     /wallpaperRoom = String\(room\.roomId\)/.test(source))
   check('关闭背景时把记录清掉（否则面板会一直静音着）',
     /wallpaperRoom = ''/.test(source))
-  check('面板里同一房间的那一路会静音，把声音让给背景',
-    /roomId === backgroundRoomId\(\)/.test(source))
+  // M12：判据从"壁纸那一个字符串"扩成"对话页上有没有任何一个在播这一间"
+  //   —— 浮窗可以同时有多个，用单值表达不了。
+  check('面板里同一房间的那一路会静音，把声音让给对话页（壁纸 + 浮窗）',
+    /overlayPlaysRoom\(roomId\)/.test(source) &&
+    /wallpaperRoom === room/.test(source) &&
+    /floatList\.some\(\(w\) => w\.roomId === room\)/.test(source))
   check('背景层自己取流，不借用面板里的 <video>（面板关掉背景也能活）',
     /function makeWallpaperLayer/.test(source) && /createChannel\(\)/.test(source))
   check('背景层自己建 <video>（不复用面板节点，避免被卸载带走）',
@@ -653,11 +669,176 @@ console.log('M7：拖头像到对话页当背景（静态契约 + 注册行为�
   check('拖放目标挂在 window 上并用捕获阶段（先于宿主决定吃不吃）',
     /addEventListener\('dragover', onDragOver, true\)/.test(source) &&
     /addEventListener\('drop', onDrop, true\)/.test(source))
-  check('没有拖动进行时一律放行（不干扰宿主的附件拖放）',
-    /if \(!draggingRoom\) return/.test(source))
+  // ★ M12：守卫从只认 draggingRoom 扩成「两种内部拖动都没有才放行」——
+  //   不这样改，拖格子到对话页会被这里直接放行掉（浮窗永远建不起来）；
+  //   也不能去掉守卫，否则宿主的附件拖放会被我们吞掉。
+  check('没有内部拖动时一律放行（不干扰宿主的附件拖放）',
+    /if \(!draggingRoom && !draggingCell\) return/.test(source))
   check('卸载时摘掉两个监听（不留全局副作用）',
     /removeEventListener\('dragover', onDragOver, true\)/.test(source) &&
     /removeEventListener\('drop', onDrop, true\)/.test(source))
+}
+
+console.log('M11：背景看直播时也能发弹幕（徽标输入框 → /danmaku/send）')
+{
+  const source = readFileSync(CLIENT, 'utf8')
+
+  check('徽标里有背景专用的发弹幕输入框（未登录时不渲染）',
+    /className: 'dshbw-dm-input'/.test(source) &&
+    /state\.isLogin \? h\('input', \{\s*className: 'dshbw-dm-input'/.test(source))
+  check('发弹幕框标注了发到背景直播间（可访问性）',
+    /'aria-label': '发弹幕到背景直播间'/.test(source))
+  check('回车即发，且阻止冒泡到宿主快捷键',
+    /e\.key === 'Enter'[\s\S]{0,160}e\.stopPropagation\(\)[\s\S]{0,120}void sendDanmaku\(\)/.test(source))
+  check('背景发弹幕走与面板同一条 GET /danmaku/send 路由',
+    /apiGet\('\/danmaku\/send', \{ roomId: String\(roomId\), msg: text \}\)/.test(source))
+  check('发到背景那一间（不是面板当前路）',
+    /const roomId = state\.room && state\.room\.roomId/.test(source))
+  check('登录态来自 /auth/status，且随 AUTH_EVENT 刷新（面板登录/退出后即时生效）',
+    /apiGet\('\/auth\/status'\)/.test(source) &&
+    /window\.addEventListener\(AUTH_EVENT, refresh\)/.test(source))
+  check('挂载时读一次登录态（只读，失败当未登录不打扰）',
+    /refresh\(\)\s*\n\s*window\.addEventListener\(AUTH_EVENT, refresh\)/.test(source))
+  check('发送失败只写 dmError、不清草稿（§5.8）',
+    /: \{ \.\.\.prev, dmSending: false, dmError: \(r && r\.error\) \|\| '发送失败' \}/.test(source))
+  check('发送成功才清空草稿',
+    /\? \{ \.\.\.prev, dmSending: false, dmInput: '' \}/.test(source))
+  check('换房间/关背景时清掉草稿与报错，不串台',
+    /dmInput: '', dmError: ''/.test(source))
+  check('徽标会折行、设最大宽度（发弹幕框进来不撑出屏幕）',
+    /flex-wrap: wrap/.test(source) && /max-width: calc\(100vw - 24px\)/.test(source))
+  check('发弹幕按钮未登录/空草稿时禁用',
+    /disabled: state\.dmSending \|\| !state\.dmInput\.trim\(\)/.test(source))
+}
+
+console.log('M12：单路也有拖动条 + 拖到对话页变成自由浮窗（状态机 + 静态契约）')
+{
+  const {
+    FLOAT_SLOT, FLOAT_ENTRY_ID, FLOAT_MIME, FLOAT_MAX, FLOAT_SIZE,
+    addFloatWindow, removeFloatWindow, moveFloatWindow, floatSnapshot, subscribeFloats, floatAudible,
+  } = mod.__test__
+  const source = readFileSync(CLIENT, 'utf8')
+
+  // ── 常量契约 ──
+  check('浮窗落点与壁纸同一个 shell.overlay（frame-wide 浮层）',
+    FLOAT_SLOT === 'shell.overlay', FLOAT_SLOT)
+  check('浮窗注册 id 带包名且与壁纸不同',
+    FLOAT_ENTRY_ID === PKG.name + '.float' && FLOAT_ENTRY_ID !== PKG.name + '.wallpaper',
+    FLOAT_ENTRY_ID)
+  check('浮窗拖拽 MIME 与壁纸 MIME 分开（落点要能分辨）',
+    FLOAT_MIME === 'application/x-dsh-bili-live-cell' && FLOAT_MIME !== 'application/x-dsh-bili-live-room',
+    FLOAT_MIME)
+  check('上限与宫格一致：最多 9 个浮窗', FLOAT_MAX === 9, String(FLOAT_MAX))
+  check('拖入后自动缩小（不是占满整页）', FLOAT_SIZE.w < 640 && FLOAT_SIZE.h < 480,
+    JSON.stringify(FLOAT_SIZE))
+
+  // ── 状态机：纯函数真跑一遍（这是这次新写的逻辑，不能只靠正则） ──
+  const before = floatSnapshot().length
+  const a = addFloatWindow({ roomId: '6', title: 'T1' }, { x: 100, y: 200 })
+  check('加一个浮窗：返回对象并进入列表', a && floatSnapshot().length === before + 1)
+  check('落点就是传进来的坐标（自由停靠，不是固定角）',
+    a && a.x === 100 && a.y === 200, a && JSON.stringify({ x: a.x, y: a.y }))
+  check('没有房间号的载荷被拒绝（不会建出空窗）', addFloatWindow({ title: 'x' }, { x: 0, y: 0 }) === null)
+  check('非数字房间号被拒绝', addFloatWindow({ roomId: 'abc' }, { x: 0, y: 0 }) === null)
+
+  const key = a.key
+  moveFloatWindow(key, 321, 77)
+  const moved = floatSnapshot().find((w) => w.key === key)
+  check('moveFloatWindow 改的是那条记录自身', moved && moved.x === 321 && moved.y === 77,
+    moved && JSON.stringify({ x: moved.x, y: moved.y }))
+
+  // 同房间回声：只让最早那个出声
+  const dup = addFloatWindow({ roomId: '6' }, { x: 10, y: 10 })
+  check('同房间的第二个浮窗不发音（避免多重回声）',
+    floatAudible(key, '6') === true && floatAudible(dup.key, '6') === false)
+  check('不同房间各自出声', floatAudible(dup.key, '99') === true)
+
+  // 上限：填到 9 个后不再接受
+  while (floatSnapshot().length < FLOAT_MAX) {
+    addFloatWindow({ roomId: '9' }, { x: 0, y: 0 })
+  }
+  check('满 9 个后第 10 个被拒绝', floatSnapshot().length === FLOAT_MAX &&
+    addFloatWindow({ roomId: '10' }, { x: 0, y: 0 }) === null, String(floatSnapshot().length))
+
+  removeFloatWindow(key)
+  check('removeFloatWindow 只摘掉那一条',
+    floatSnapshot().length === FLOAT_MAX - 1 && !floatSnapshot().some((w) => w.key === key))
+  let notified = 0
+  const off = subscribeFloats(() => { notified += 1 })
+  addFloatWindow({ roomId: '11' }, { x: 5, y: 5 })
+  off()
+  addFloatWindow({ roomId: '12' }, { x: 5, y: 5 })
+  check('订阅者收到变更、退订后不再收到', notified === 1, String(notified))
+  // 清干净，别把状态漏给后面的断言
+  for (const w of floatSnapshot()) removeFloatWindow(w.key)
+  check('可以全部关光', floatSnapshot().length === 0)
+
+  // ── 面板里的拖动条：单路也必须有 ──
+  check('拖动条不再由格数决定（单路也渲染）',
+    /draggable: true,/.test(source) && !/draggable: cells\.length > 1/.test(source))
+  check('拖动时同时写入浮窗载荷（拖到对话页才认得出）',
+    /draggingCell = payload/.test(source) && /setData\(FLOAT_MIME/.test(source))
+  check('拖动条提示里写明"拖到对话页会变小窗"',
+    /拖到对话页[\s\S]{0,20}小窗/.test(source))
+
+  // ── 浮窗层本身 ──
+  check('浮窗层是独立工厂（不并进壁纸层）',
+    /function makeFloatLayer/.test(source) && /return FloatLayer/.test(source))
+  check('浮窗注册在 apply 里（用 id 不是 key）',
+    /ctx\.slots\.register\(\s*\{ name: FLOAT_SLOT, id: FLOAT_ENTRY_ID, order: 6 \}/.test(source))
+  check('浮窗浮在 UI 之上（z-index 为正，与壁纸的 -2 相反）',
+    /\.dshfw-win \{[^}]*z-index: 1/s.test(source))
+  check('浮窗自己建 <video>、自己起一条流（面板关掉小窗还活）',
+    /function FloatWindow/.test(source) && /className: 'dshfw-stage'/.test(source))
+  check('浮窗保留弹幕（自己的 danmaku 实例 + canvas 容器）',
+    /const dm = createDanmaku\(\)/.test(source) && /className: 'dshfw-dm'/.test(source))
+  check('浮窗保留发弹幕（走同一条 /danmaku/send）',
+    /apiGet\('\/danmaku\/send', \{ roomId: String\(win\.roomId\), msg: text \}\)/.test(source))
+  check('浮窗保留弹幕开关', /dm\.setDanmakuEnabled\(!entry\.dm\.danmaku\.enabled/.test(source))
+  check('浮窗可关闭（关不掉等于界面坏掉）',
+    /removeFloatWindow\(win\.key\)/.test(source) && /'aria-label': '关掉这个小窗'/.test(source))
+  check('浮窗自由拖动（指针事件，不是只给固定位置）',
+    /onBarPointerDown/.test(source) && /onBarPointerMove/.test(source) && /moveFloatWindow\(win\.key/.test(source))
+  check('拖出去不会完全消失（夹在视口内）',
+    /window\.innerWidth - 80/.test(source) && /window\.innerHeight - 40/.test(source))
+
+  // ── ★ 回归：用户 2026-12-08 实测"小窗能拖，但右上角两颗按钮没反应" ──
+  //   根因是三件事叠在一起，这三条断言各钉一个：
+  //     1) 顶部条 pointerdown 无条件 preventDefault + stopPropagation
+  //     2) 在按钮上 setPointerCapture（捕获把 click 重定向走）
+  //     3) 拖动没有"是否真的移动过"的区分
+  check('★ 顶部条 pointerdown 不再无条件 preventDefault（否则按钮 click 被吃掉）',
+    !/function onBarPointerDown\(e\) \{[\s\S]{0,400}?e\.preventDefault\(\)/.test(source))
+  check('★ 按钮上不启动拖动（isBarControl 拦在前面）',
+    /function isBarControl\(target\)/.test(source) &&
+    /if \(isBarControl\(e\.target\)\) return/.test(source))
+  check('★ 两颗按钮都标了 data-dshfw-control（弹幕开/关 与 ×）',
+    (source.match(/'data-dshfw-control': ''/g) || []).length >= 2)
+  check('★ setPointerCapture 只在真的移动后才调用（不在 pointerdown 里无条件捕获）',
+    /if \(!drag\.moved\) \{[\s\S]{0,300}setPointerCapture/.test(source) &&
+    !/function onBarPointerDown\(e\) \{[\s\S]{0,300}setPointerCapture/.test(source))
+  check('★ 拖动按"原点 + 位移"算，不再每次重取 rect（按钮失效的另一半原因）',
+    /originX: win\.x/.test(source) && /drag\.originX \+ dx/.test(source))
+  check('★ 释放捕获也只在实际拖动过之后',
+    /if \(drag\.moved\) \{[\s\S]{0,120}releasePointerCapture/.test(source))
+  check('浮窗只写 muted、绝不改 volume（回声控制不能动用户音量）',
+    /const shouldMute = !audible/.test(source) && /video\.muted = shouldMute/.test(source))
+  check('卸载时摘掉自己的 <style> 与流（不留孤儿）',
+    /style\.remove\(\)/.test(source) && /channel\.stopPlayback\(\)/.test(source))
+
+  // ── 落点：拖格子不再被壁纸那条守卫吞掉 ──
+  check('drop 守卫认两种内部拖动（否则浮窗永远建不起来）',
+    /if \(!draggingRoom && !draggingCell\) return/.test(source))
+  check('drop 先分派浮窗、再分派壁纸（拖头像仍是整页背景）',
+    /if \(cellPayload\) \{[\s\S]{0,400}addFloatWindow\(payload/.test(source) &&
+    /requestWallpaper\(payload\)/.test(source))
+  // ★ 这条防的是最容易漏的串台：在宫格里拖一下排序，窗口捕获阶段的 drop
+  //   也会建出一个浮窗（同一个房间多出一个窗）。判据走自己的标记属性，
+  //   不依赖宿主的类名。
+  check('面板内的排序落点不会被当成"拖到对话页"',
+    /insideBiliPanel\(event\.target\)/.test(source) &&
+    /'data-dsh-bili-live-panel': ''/.test(source) &&
+    /function insideBiliPanel/.test(source))
 }
 
 console.log('M5.1：顶部栏入口 / 在播头像（纯函数 + 静态契约）')
@@ -1148,9 +1329,24 @@ console.log('可发布状态：包元数据 / 名称一致性 / 文档资源（�
     check('files 包含 ' + required, files.includes(required))
   }
   check('files 包含 README（npm 页与详情页回退）', files.includes('README.md'))
+  check('files 包含 CHANGELOG（版本变更对用户可见）', files.includes('CHANGELOG.md'))
   check('files 包含 LICENSE', files.includes('LICENSE'))
   check('files 未包含 dev/（自检脚本不随包分发）', !files.some((f) => f.startsWith('dev')))
   check('files 未包含 node_modules', !files.some((f) => f.startsWith('node_modules')))
+  // ★ 内部文档/工具绝不能进包：发布物只应含运行时 + 面向用户/贡献者的文件。
+  check('files 未包含 scripts/（维护者工具不随包分发）',
+    !files.some((f) => f.startsWith('scripts')))
+  check('files 未包含 RELEASING.md（维护者说明不随包分发）',
+    !files.includes('RELEASING.md'))
+
+  // ── 仓库里不该有内部交接文档 ──
+  // 发布准备时把 AGENTS.md 与临时探针移出/删除了；这条防止它们又被加回来。
+  check('仓库内不存在 AGENTS.md（内部交接文档已移出仓库）',
+    !existsSync(join(HERE, '..', 'AGENTS.md')))
+  check('dev/ 里没有临时探针（只保留可回归的自检脚本）',
+    !existsSync(join(HERE, '..', 'dev', 'probe-m5.mjs')))
+  check('维护者脚本存在且不参与打包',
+    existsSync(join(HERE, '..', 'scripts', 'set-release-target.mjs')))
 
   // ── 详情文档与图标 ──
   const detail = PKG.name && JSON.parse(readFileSync(join(HERE, '..', 'locale', 'en.json'), 'utf8'))
@@ -1191,6 +1387,20 @@ console.log('可发布状态：包元数据 / 名称一致性 / 文档资源（�
     !/summary|摘要|summarize/i.test(metaText))
   check('元数据不再写错的路数（2~4 路）', !/2~4|2-4 路/.test(metaText))
   check('元数据如实写明 9 路上限', /nine|9/.test(metaText))
+
+  // ── 卖点必须进元数据 ──
+  // 插件市场里用户只看得到 title/description：招牌功能漏掉，等于没有这个功能。
+  // 1.5.0 加了浮窗，描述必须跟着长，否则市场里仍只看到旧卖点。
+  check('元数据写明浮窗能力（1.5.0 的招牌功能）',
+    /float|浮窗|小窗/i.test(zhLocale.meta.description) &&
+    /float/i.test(detail.meta.description))
+  check('元数据写明壁纸背景与一键静音',
+    /wallpaper|壁纸/i.test(zhLocale.meta.description) &&
+    /mute|静音/i.test(zhLocale.meta.description))
+  check('package.description 不超过 npm 建议上限（250 字符）',
+    PKG.description.length <= 250, String(PKG.description.length))
+  check('元数据是纯文本（不含不会渲染的 markdown 加粗）',
+    !/\*\*/.test(zhLocale.meta.description + detail.meta.description))
 
   // ── 第三方许可随包 ──
   check('THIRD_PARTY_NOTICES 记录了 hls.js 与其许可',

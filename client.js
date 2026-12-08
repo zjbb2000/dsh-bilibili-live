@@ -436,10 +436,90 @@ window.__ModuleLoader__.load({
 .dshbw-badge {
   position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%);
   display: flex; align-items: center; gap: 8px;
+  /* 发弹幕框进来后一行放得下就一行，放不下自动折行，不会撑出屏幕 */
+  flex-wrap: wrap; justify-content: center; max-width: calc(100vw - 24px);
   padding: 4px 10px; border-radius: 999px;
   background: rgba(0,0,0,.68); color: #fff;
   font: 11px/1.4 system-ui, -apple-system, sans-serif;
   backdrop-filter: blur(6px);
+}
+/* 发弹幕的输入框：发到当前背景这一间，与面板同一条 /danmaku/send */
+.dshbw-dm-input {
+  width: 150px; height: 20px; padding: 0 6px;
+  background: rgba(255,255,255,.1); color: #fff;
+  border: 1px solid rgba(255,255,255,.4); border-radius: 4px;
+  font: 11px/1.4 system-ui, -apple-system, sans-serif;
+  outline: none;
+}
+.dshbw-dm-input::placeholder { color: rgba(255,255,255,.55); }
+.dshbw-dm-input:focus { border-color: rgba(255,255,255,.75); }
+.dshbw-dm-err { color: #ffb4b4; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+`
+
+    /**
+     * M12：浮动小窗的样式（与壁纸层的样式分开注入）。
+     *
+     * 为什么单独一份而不是并进 WALLPAPER_CSS：壁纸层与浮窗层是两个独立注册的
+     * overlay 组件，谁先挂载不确定，各挂各的 <style> 卸载时各自摘掉最干净。
+     */
+    const FLOAT_CSS = `
+/* ── M12：拖到对话页的浮动小窗（自由位置，浮在 UI 之上） ── */
+.dshfw-win {
+  position: fixed; z-index: 1;
+  display: flex; flex-direction: column;
+  border-radius: 8px; overflow: hidden;
+  background: #05070b; color: #fff;
+  box-shadow: 0 8px 28px rgba(0,0,0,.55);
+  border: 1px solid rgba(255,255,255,.18);
+  font: 11px/1.4 system-ui, -apple-system, sans-serif;
+}
+/* 小窗的拖动条：与面板里格子的那条同一套手感 */
+.dshfw-bar {
+  flex: 0 0 auto; height: 20px; cursor: grab;
+  display: flex; align-items: center; gap: 6px;
+  padding: 0 6px; background: rgba(255,255,255,.1);
+  user-select: none;
+}
+.dshfw-bar:active { cursor: grabbing; }
+.dshfw-name {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dshfw-btn {
+  flex: 0 0 auto; height: 16px; padding: 0 5px; font-size: 10px;
+  background: rgba(255,255,255,.14); color: #fff; cursor: pointer;
+  border: 1px solid transparent; border-radius: 3px;
+}
+.dshfw-btn:hover { background: rgba(255,255,255,.26); }
+.dshfw-stage { position: relative; flex: 1 1 auto; min-height: 0; background: #05070b; }
+.dshfw-stage > video { width: 100%; height: 100%; display: block; background: #05070b; object-fit: contain; }
+/* 弹幕 canvas 由 attachDanmaku 塞进这个容器内部（不归 React 管） */
+.dshfw-dm { position: absolute; inset: 0; pointer-events: none; }
+.dshfw-foot {
+  flex: 0 0 auto; display: flex; gap: 4px; align-items: center;
+  padding: 3px 5px; background: rgba(0,0,0,.55);
+}
+.dshfw-input {
+  flex: 1 1 auto; min-width: 0; height: 18px; padding: 0 5px; font-size: 10px;
+  background: rgba(255,255,255,.1); color: #fff;
+  border: 1px solid rgba(255,255,255,.35); border-radius: 3px; outline: none;
+}
+.dshfw-input::placeholder { color: rgba(255,255,255,.5); }
+.dshfw-send {
+  flex: 0 0 auto; height: 18px; padding: 0 6px; font-size: 10px;
+  background: var(--dsw-alias-brand-primary); color: #fff; cursor: pointer;
+  border: none; border-radius: 3px;
+}
+.dshfw-send:disabled { opacity: .5; cursor: default; }
+.dshfw-err { padding: 0 5px 3px; color: #ffb4b4; font-size: 10px; }
+.dshfw-stub { padding: 6px; color: rgba(255,255,255,.65); font-size: 10px; }
+/* 拖动格子到对话页时的接收提示：告诉用户「松手会变成浮窗」 */
+.dshfw-hint {
+  position: fixed; left: 50%; top: 14px; transform: translateX(-50%);
+  z-index: 2147483000; pointer-events: none;
+  padding: 5px 12px; border-radius: 999px;
+  background: rgba(0,0,0,.8); color: #fff; font: 11px/1.4 system-ui, -apple-system, sans-serif;
+  border: 1px solid rgba(255,255,255,.3);
 }
 `
     /**
@@ -452,8 +532,143 @@ window.__ModuleLoader__.load({
     let wallpaperRoom = ''
     function backgroundRoomId() { return wallpaperRoom }
 
+    /**
+     * 面板里这一路该不该为"对话页上的同房间播放"让出声音。
+     *
+     * 对话页上有两种独立的播放实例：整页壁纸（一条流）和自由浮窗（每窗一条流）。
+     * 同一个房间在面板里可能同时也在播 —— 三处都出声就是三重回声。
+     *
+     * 之所以要按房间逐条问，而不是返回"某个字符串"：壁纸是单例（一个房间），
+     * 浮窗可以同时有多个、各播不同房间，用单值表达不了。
+     */
+    function overlayPlaysRoom(roomId) {
+      const room = String(roomId || '')
+      if (!room) return false
+      if (wallpaperRoom === room) return true
+      return floatList.some((w) => w.roomId === room)
+    }
+
     /** 拖动开始时的载荷（dragstart 只有 dataTransfer，塞不进对象）。 */
     let draggingRoom = null
+
+    // ─────────────── M12：拖到对话页的浮动小窗（自由位置） ───────────────
+    //
+    // 用户 2026-12-08 要求：单路 / 多路的播放窗口都能拖到对话页，**最多 9 个**；
+    // 拖进去之后自动缩小、自由停靠，并且保留弹幕与发弹幕。
+    //
+    // 与 M7 壁纸层的分工（两个入口都要保留，用户明确选了「保留」）：
+    //   - 拖**会话标题栏的头像** → 整页壁纸背景（一条流铺满、z-index 为负）；
+    //   - 拖**格子上的拖动条** → 自由浮窗（一条流、小窗、压在最上层、可点）。
+    //
+    // 为什么浮窗不复用壁纸层：两者的层叠方向正好相反。壁纸必须**落在 UI 背后**
+    // （挂 body + 负 z-index），浮窗必须**浮在 UI 之上**且可交互，
+    // 所以它注册在 `shell.overlay`（frame-wide 浮层）里、z-index 为正。
+    const FLOAT_MAX = 9
+    /**
+     * 小窗默认尺寸。
+     *
+     * 高度按 16:9 反算：320 × 9/16 = 180，加上顶部条 20 + 页脚 24 + 边框 2 = 226。
+     * 取 230 留 4px 余量，画面几乎填满而不出现多余黑边。
+     */
+    const FLOAT_SIZE = { w: 320, h: 230 }
+    /** 浮窗的拖拽 MIME：与壁纸的 MIME 分开，落点才知道要建哪种。 */
+    const FLOAT_MIME = 'application/x-dsh-bili-live-cell'
+
+    /** 正在被拖动的格子（格子拖动条 dragstart 时写入，drop 时清掉）。 */
+    let draggingCell = null
+    /**
+     * 落点是不是在**侧栏面板里**（而不是对话页）。
+     *
+     * 用途只有一个：把「宫格内排序」和「拖到对话页变小窗」区分开。
+     * 判据是面板根节点上的标记属性，不依赖宿主的类名（宿主改一次就全崩）。
+     */
+    function insideBiliPanel(node) {
+      // drop 的 target 可能是文本节点（nodeType 3），从它的父元素起步再往上走
+      let el = node && node.nodeType === 1 ? node : (node && node.parentElement)
+      while (el) {
+        if (el.hasAttribute && el.hasAttribute('data-dsh-bili-live-panel')) return true
+        el = el.parentElement
+      }
+      return false
+    }
+    let floatSeq = 0
+    /** 浮窗列表（模块级：overlay 组件由宿主随时挂载，状态不能跟着它走）。 */
+    let floatList = []
+    const floatSubs = new Set()
+
+    function emitFloats() {
+      const snapshot = floatList
+      for (const fn of floatSubs) fn(snapshot)
+    }
+
+    function subscribeFloats(fn) {
+      floatSubs.add(fn)
+      return () => { floatSubs.delete(fn) }
+    }
+
+    function floatSnapshot() { return floatList }
+
+    /**
+     * 把一个格子（房间）加成浮窗。
+     *
+     * `at` 是落点坐标（拖着松手的位置），用于"自由停在鼠标处"。
+     * 超出 9 个返回 null —— 上限与宫格一致，不另造一套规则。
+     */
+    function addFloatWindow(payload, at) {
+      const roomId = String((payload && payload.roomId) || '')
+      if (!/^\d{1,12}$/.test(roomId)) return null
+      if (floatList.length >= FLOAT_MAX) return null
+      floatSeq += 1
+      const n = floatList.length
+      const win = {
+        key: 'f' + floatSeq,
+        roomId,
+        uname: String((payload && payload.uname) || ''),
+        title: String((payload && payload.title) || ''),
+        // 落点居中在鼠标处；没给坐标就按序号错开，避免全部叠在一点
+        x: at && Number.isFinite(at.x) ? Math.round(at.x) : 24 + (n % 5) * 26,
+        y: at && Number.isFinite(at.y) ? Math.round(at.y) : 96 + (n % 5) * 26,
+        w: FLOAT_SIZE.w,
+        h: FLOAT_SIZE.h,
+        muted: false,
+      }
+      floatList = [...floatList, win]
+      emitFloats()
+      return win
+    }
+
+    function removeFloatWindow(key) {
+      const next = floatList.filter((w) => w.key !== key)
+      if (next.length === floatList.length) return
+      floatList = next
+      emitFloats()
+    }
+
+    /** 挪动浮窗（自由停靠；边界由组件在渲染时夹取）。 */
+    function moveFloatWindow(key, x, y) {
+      let changed = false
+      floatList = floatList.map((w) => {
+        if (w.key !== key) return w
+        const nx = Math.round(x)
+        const ny = Math.round(y)
+        if (nx === w.x && ny === w.y) return w
+        changed = true
+        return { ...w, x: nx, y: ny }
+      })
+      if (changed) emitFloats()
+    }
+
+    /**
+     * 这个浮窗该不该出声。
+     *
+     * 同一个房间"面板 / 浮窗 / 壁纸"会各开一条流，全都有声就是多重回声。
+     * 规则：**同一房间只有最早的那一个浮窗出声**，且壁纸正在播这一间时让给壁纸。
+     */
+    function floatAudible(key, roomId, snapshot) {
+      if (wallpaperRoom && wallpaperRoom === roomId) return false
+      const first = (snapshot || floatList).find((w) => w.roomId === roomId)
+      return !first || first.key === key
+    }
 
     // ─────────────── 面板同步（模块级，所有路共享） ───────────────
 
@@ -1479,6 +1694,8 @@ window.__ModuleLoader__.load({
      *      半透明，否则内容区的不透明底色会把整块背景盖死。
      *   3. **可退出**：必须有看得见、点得到的退出方式。这是 §1.4.1 那类教训
      *      —— 关不掉的背景等于把界面变成一个坏掉的应用。
+     *   4. **能发弹幕**：用户 2026-12-08 要求——在对话页把直播当背景看时也要能发弹幕，
+     *      不必切回右侧面板。徽标里带一个输入框，走与面板同一条 `/danmaku/send` 路由。
      */
     function makeWallpaperLayer(getTheme) {
       function WallpaperLayer() {
@@ -1492,6 +1709,10 @@ window.__ModuleLoader__.load({
           volume: 0.8, muted: false,
           /** 被浏览器自动播放策略拦过 → 徽标上给一个显眼的"开声音"。 */
           blocked: false,
+          /** 登录态：发弹幕需要 B 站账号，退出后输入框消失。 */
+          isLogin: false,
+          /** 发弹幕草稿 / 发送中 / 错误，与面板里的同名状态彼此独立。 */
+          dmInput: '', dmSending: false, dmError: '',
         })
 
         /**
@@ -1592,10 +1813,14 @@ window.__ModuleLoader__.load({
           })
           // 背景开始播这一间 → 面板里同一间的那一路要把声音让出来（避免双声道）
           wallpaperRoom = String(room.roomId)
+          // ★ M12：浮窗层也要重算回声 —— 壁纸现在是"谁在出声"的最大优先级，
+          //   它的开关会改变浮窗的 audible 结果。不通知的话浮窗会继续出声。
+          emitFloats()
           void channel.play(String(room.roomId), 10000, 0)
           return () => {
             alive = false
             wallpaperRoom = ''
+            emitFloats()
             try { off() } catch { /* 忽略 */ }
             try { channel.stopPlayback() } catch { /* 忽略 */ }
             if (channelRef.current === channel) channelRef.current = null
@@ -1653,11 +1878,52 @@ window.__ModuleLoader__.load({
               room: { roomId: String(detail.roomId), uname: String(detail.uname || ''), title: String(detail.title || '') },
               status: 'resolving',
               error: '',
+              // 换房间 → 清掉上一间的发弹幕草稿和报错，别串台
+              dmInput: '', dmError: '',
             }))
           }
           window.addEventListener(WALLPAPER_EVENT, onRequest)
           return () => window.removeEventListener(WALLPAPER_EVENT, onRequest)
         }, [])
+
+        /**
+         * 登录态：徽标里的发弹幕框只在登录时出现。
+         *
+         * 两个来源：
+         *   1. 挂载时只读查一次 `/auth/status`（失败就当未登录，不打扰用户）；
+         *   2. 面板里扫码登录 / 退出会派发 `AUTH_EVENT`，这里跟着刷新，
+         *      不必等用户重新拖一次背景。凭据始终只存在 Host 侧。
+         */
+        React.useEffect(() => {
+          let alive = true
+          const refresh = () => {
+            apiGet('/auth/status').then((r) => {
+              if (alive && r && r.ok) setState((prev) => ({ ...prev, isLogin: !!r.isLogin }))
+            }).catch(() => {})
+          }
+          refresh()
+          window.addEventListener(AUTH_EVENT, refresh)
+          return () => { alive = false; window.removeEventListener(AUTH_EVENT, refresh) }
+        }, [])
+
+        /**
+         * 发弹幕：发到当前背景这一间。
+         *
+         * 走与侧栏面板完全相同的 `/danmaku/send` GET 路由（宿主只接受 GET/HEAD），
+         * 成功清空草稿、失败留着草稿并报错（§5.8）。
+         */
+        async function sendDanmaku() {
+          const text = state.dmInput.trim()
+          const roomId = state.room && state.room.roomId
+          if (!text || !/^\d{1,12}$/.test(String(roomId || ''))) return
+          setState((prev) => ({ ...prev, dmSending: true, dmError: '' }))
+          const r = await apiGet('/danmaku/send', { roomId: String(roomId), msg: text }).catch((e) => ({
+            ok: false, error: String((e && e.message) || e),
+          }))
+          setState((prev) => r && r.ok
+            ? { ...prev, dmSending: false, dmInput: '' }
+            : { ...prev, dmSending: false, dmError: (r && r.error) || '发送失败' })
+        }
 
         // 样式只注入一次；卸载时摘掉（不在页面里留孤儿 <style>）
         React.useEffect(() => {
@@ -1676,6 +1942,38 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'dshbw-badge' },
           h('span', { style: { flex: '0 0 auto' } }, '背景：' + label),
           state.error ? h('span', { style: { color: '#ffb4b4', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, state.error) : null,
+
+          /**
+           * 发弹幕：用户 2026-12-08 要求——背景看直播时也能发。
+           * 仅登录时出现（与面板同一条规则），回车即发；草稿发送失败时保留。
+           */
+          state.isLogin ? h('input', {
+            className: 'dshbw-dm-input',
+            value: state.dmInput,
+            placeholder: '发弹幕…（回车）',
+            'aria-label': '发弹幕到背景直播间',
+            title: '发弹幕到背景直播间',
+            disabled: state.dmSending,
+            maxLength: 100,
+            onClick: (e) => e.stopPropagation(),
+            onChange: (e) => setState((prev) => ({ ...prev, dmInput: e.target.value, dmError: '' })),
+            onKeyDown: (e) => {
+              if (e.key === 'Enter') {
+                // 别让回车冒泡到宿主层面的快捷键/发送器（徽标在 frame-wide 浮层里）
+                e.stopPropagation()
+                e.preventDefault()
+                void sendDanmaku()
+              }
+            },
+          }) : null,
+          state.isLogin ? h('button', {
+            style: { ...S.btnPrimary, height: 20, padding: '0 8px', fontSize: 10, flex: '0 0 auto' },
+            onClick: () => void sendDanmaku(),
+            disabled: state.dmSending || !state.dmInput.trim(),
+            'aria-label': '发送弹幕到背景直播间',
+            title: '发送弹幕到背景直播间',
+          }, state.dmSending ? '…' : '发送') : null,
+          state.dmError ? h('span', { className: 'dshbw-dm-err', role: 'alert' }, state.dmError) : null,
 
           /**
            * 音量：喇叭 + 滑块。背景本来就是拿来听的，这一组控件不是可选项。
@@ -1713,12 +2011,331 @@ window.__ModuleLoader__.load({
 
           h('button', {
             style: { ...S.btn, height: 20, padding: '0 8px', fontSize: 10 },
-            onClick: () => setState((prev) => ({ ...prev, room: null, status: 'idle', error: '', blocked: false })),
+            onClick: () => setState((prev) => ({ ...prev, room: null, status: 'idle', error: '', blocked: false, dmInput: '', dmError: '' })),
             title: '把背景关掉（直播本身还在侧栏面板里继续）',
           }, '关闭背景'),
         )
       }
       return WallpaperLayer
+    }
+
+    // ─────────────── M12：浮动小窗层（自由位置，最多 9 个） ───────────────
+    /**
+     * 把面板里的格子"搬"到对话页上变成一个小窗。
+     *
+     * 与壁纸层的三点不同（每一条都是硬需求，不能省）：
+     *   1. **浮在 UI 之上**：注册在 `shell.overlay`（frame-wide 浮层）里，z-index 为正。
+     *      这与壁纸层相反（壁纸挂 body + 负 z-index 落 UI 背后），两者不能混成一个。
+     *   2. **自由停靠**：拖动小窗自己的顶部条挪位置，坐标存在模块级列表里 ——
+     *      这个组件会被宿主随时挂载/卸载，状态跟着它会丢。
+     *   3. **保留全部功能**：弹幕（自己一条流 → SSE + canvas）、发弹幕、静音、关闭。
+     *      弹幕不是"重放面板那一路"，而是这个窗口自己连一条 —— 与壁纸层同一个取舍。
+     *
+     * 上限 9 个与宫格一致（用户 2026-12-08 明确"最多 9 个都能拖"）。
+     */
+    function makeFloatLayer(getTheme) {
+      /**
+       * 单个小窗。
+       *
+       * 它有自己的一整条链路：取流 channel → <video> → 弹幕 danmaku → canvas，
+       * 与面板里的格子完全独立（面板那一路关掉，浮窗还活着）。
+       */
+      function FloatWindow({ win, audible }) {
+        const videoRef = React.useRef(null)
+        const dmLayerRef = React.useRef(null)
+        const channelRef = React.useRef(null)
+        /** 拖动中的偏移（指针相对窗口左上角），拖出小窗也不跳。 */
+        const dragRef = React.useRef(null)
+        const [ui, setUi] = React.useState({
+          status: 'resolving', error: '', watched: '',
+          danmakuStatus: 'idle', danmakuEnabled: true,
+          dmInput: '', dmSending: false, dmError: '',
+          /** 被自动播放策略拦过 → 页脚显示一个显眼的「🔇 开声音」。 */
+          blocked: false,
+        })
+
+        // ── 取流 + 弹幕：一条独立的流 ──
+        React.useEffect(() => {
+          const video = videoRef.current
+          if (!video) return () => {}
+          let alive = true
+          const channel = createChannel()
+          const dm = createDanmaku()
+          channelRef.current = { channel, dm }
+          channel.player.video = video
+          channel.player.volume = 0.8
+          /**
+           * ★ 把这一窗弹幕开关的**真实初值**同步进 ui。
+           *
+           * 不写这一行，ui.danmakuEnabled 会一直是 state 里那个写死的 `true`，
+           * 与用户的实际偏好（localStorage 里可能存的是"关"）对不上：
+           * 按钮显示"弹幕开"、实际弹幕是关的，点一下又是往回打开。
+           */
+          setUi((prev) => ({ ...prev, danmakuEnabled: dm.danmaku.enabled }))
+
+          const offPlayer = channel.player.subscribe((patch) => {
+            if (!alive) return
+            setUi((prev) => {
+              const next = { ...prev }
+              if (patch.status) next.status = patch.status
+              if (patch.error) next.error = String(patch.error)
+              if (patch.blockedAutoplay) {
+                // 被自动播放策略拦过 → 已经静音播出画面，给小窗一个"点一下开声音"
+                next.blocked = true
+                next.error = '浏览器拦了自动播放，已静音；点小窗里的 🔊 开声音'
+              }
+              return next
+            })
+          })
+          const offDm = dm.danmaku.subscribe((patch) => {
+            if (!alive) return
+            setUi((prev) => {
+              const next = { ...prev }
+              if (patch.danmakuStatus) next.danmakuStatus = patch.danmakuStatus
+              if (patch.watched !== undefined) next.watched = patch.watched
+              if (patch.danmakuEnabled !== undefined) next.danmakuEnabled = patch.danmakuEnabled
+              return next
+            })
+          })
+
+          void channel.play(String(win.roomId), 10000, 0).then(() => {
+            if (!alive) return
+            // 回放不连直播弹幕（与面板同一纪律）
+            if (channel.player.mode !== 'replay') dm.connectDanmaku(String(win.roomId))
+          })
+
+          return () => {
+            alive = false
+            try { offPlayer() } catch { /* 忽略 */ }
+            try { offDm() } catch { /* 忽略 */ }
+            try { dm.detachDanmaku() } catch { /* 忽略 */ }
+            try { dm.disconnectDanmaku() } catch { /* 忽略 */ }
+            try { channel.stopPlayback() } catch { /* 忽略 */ }
+            channelRef.current = null
+          }
+        }, [win.roomId])
+
+        /** 弹幕 canvas 挂在 stage 里的空容器内部（不归 React 管，见 attachDanmaku）。 */
+        React.useEffect(() => {
+          const entry = channelRef.current
+          const layer = dmLayerRef.current
+          if (!entry || !layer) return () => {}
+          entry.dm.attachDanmaku(layer, videoRef.current)
+          return () => { try { entry.dm.detachDanmaku() } catch { /* 忽略 */ } }
+        }, [win.roomId])
+
+        /**
+         * 回声控制：同一房间只让最早的那个浮窗出声，壁纸正在播这一间时整窗静音。
+         * 只写 `muted`，绝不改 `volume`（AGENTS.md §4 那条坑）。
+         */
+        React.useEffect(() => {
+          const video = videoRef.current
+          if (!video) return
+          const shouldMute = !audible
+          if (video.muted === shouldMute) return
+          video.muted = shouldMute
+        }, [audible, ui.status])
+
+        // ── 自由拖动：整个窗口跟着指针走 ──
+        /**
+         * ★ 三个必须同时做到，少一个按钮就点不动（用户 2026-12-08 实测）：
+         *
+         *   1. **按钮上不启动拖动**。顶部条里嵌着「弹幕开/关」和「×」两颗按钮，
+         *      在条上按下会冒泡到这里。如果在条上下手就 `preventDefault` +
+         *      `stopPropagation`，按钮的 click 会被吃掉 —— 表现就是"窗口能拖，
+         *      但右上角两颗按钮完全没反应"。
+         *   2. **不要在按钮上 setPointerCapture**。指针捕获会把随后的
+         *      pointerup/click 全部重定向到条元素，按钮再也收不到 click。
+         *      （即使不 preventDefault，捕获本身也足够让按钮失效。）
+         *   3. **只在真的移动过之后才捕获/拖动**。单纯"按下"不该进入拖动状态。
+         */
+        function isBarControl(target) {
+          let el = target && target.nodeType === 1 ? target : (target && target.parentElement)
+          while (el) {
+            if (el.getAttribute && el.getAttribute('data-dshfw-control') !== null) return true
+            el = el.parentElement
+          }
+          return false
+        }
+
+        function onBarPointerDown(e) {
+          // 只有主键（左键）才拖；右键/中键放行
+          if (e.button !== undefined && e.button !== 0) return
+          // ★ 点在按钮上 → 完全交给按钮，不拦事件、不捕获指针
+          if (isBarControl(e.target)) return
+          // 拖动起点：记下指针相对窗口左上角的偏移，但**先不捕获**
+          dragRef.current = {
+            dx: e.clientX,
+            dy: e.clientY,
+            originX: win.x,
+            originY: win.y,
+            id: e.pointerId,
+          }
+        }
+        function onBarPointerMove(e) {
+          const drag = dragRef.current
+          if (!drag) return
+          const dx = e.clientX - drag.dx
+          const dy = e.clientY - drag.dy
+          // 位移过小当作"没拖"，避免手抖就把窗口挪歪 1~2px
+          if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 3) return
+          if (!drag.moved) {
+            drag.moved = true
+            /**
+             * ★ 到这一步才捕获指针：拖动过程里指针会移出那条 20px 的窄条
+             *   （窗口跟着走、鼠标更快），不捕获就会中途丢掉 pointermove。
+             *   而按钮在上一步已经被排除、从不进入这里，所以捕获不会波及按钮。
+             */
+            try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* 忽略 */ }
+          }
+          // 夹在视口内：窗口不许被拖到完全看不见的地方（否则等于关不掉）
+          const maxX = Math.max(0, window.innerWidth - 80)
+          const maxY = Math.max(0, window.innerHeight - 40)
+          moveFloatWindow(win.key,
+            Math.min(maxX, Math.max(-10, drag.originX + dx)),
+            Math.min(maxY, Math.max(0, drag.originY + dy)))
+        }
+        function onBarPointerUp(e) {
+          const drag = dragRef.current
+          if (!drag) return
+          dragRef.current = null
+          if (drag.moved) {
+            try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* 忽略 */ }
+          }
+        }
+
+        /** 发弹幕：发到这个窗口自己的房间，与面板同一条路由。 */
+        async function sendDanmaku() {
+          const text = ui.dmInput.trim()
+          if (!text) return
+          setUi((prev) => ({ ...prev, dmSending: true, dmError: '' }))
+          const r = await apiGet('/danmaku/send', { roomId: String(win.roomId), msg: text })
+            .catch((e) => ({ ok: false, error: String((e && e.message) || e) }))
+          setUi((prev) => r && r.ok
+            ? { ...prev, dmSending: false, dmInput: '' }
+            : { ...prev, dmSending: false, dmError: (r && r.error) || '发送失败' })
+        }
+
+        const name = win.title || win.uname || win.roomId
+        const statusText = ui.status === 'playing' ? '' : (STATUS_TEXT[ui.status] || ui.status)
+
+        return h('div', {
+          className: 'dshfw-win',
+          style: { left: win.x + 'px', top: win.y + 'px', width: win.w + 'px', height: win.h + 'px' },
+        },
+          // 顶部条：拖动它就是移动窗口（自由停靠）
+          h('div', {
+            className: 'dshfw-bar',
+            onPointerDown: onBarPointerDown,
+            onPointerMove: onBarPointerMove,
+            onPointerUp: onBarPointerUp,
+            onPointerCancel: onBarPointerUp,
+            title: '按住这里拖动，可以把小窗放到任意位置',
+            'aria-label': '拖动这个小窗',
+          },
+            h('span', { className: 'dshfw-name', title: name + (win.title ? ' · ' + win.title : '') },
+              name + (statusText ? ' · ' + statusText : '')),
+            h('span', {
+              className: 'dshfw-name',
+              style: { flex: '0 0 auto', opacity: .6, maxWidth: 70 },
+              title: ui.watched ? '看过 ' + ui.watched : '',
+            }, ui.watched ? '👁 ' + ui.watched : ''),
+            h('button', {
+              className: 'dshfw-btn',
+              // ★ 标记为"控件"：顶部条据此不启动拖动、不拦事件（否则点不动）
+              'data-dshfw-control': '',
+              onClick: () => {
+                const entry = channelRef.current
+                if (!entry) return
+                entry.dm.setDanmakuEnabled(!entry.dm.danmaku.enabled, entry.channel.player)
+              },
+              title: ui.danmakuEnabled ? '关闭这一窗的弹幕' : '打开这一窗的弹幕',
+            }, ui.danmakuEnabled ? '弹幕开' : '弹幕关'),
+            h('button', {
+              className: 'dshfw-btn',
+              'data-dshfw-control': '',
+              onClick: () => removeFloatWindow(win.key),
+              title: '关掉这个小窗（直播本身还在侧栏面板里继续）',
+              'aria-label': '关掉这个小窗',
+            }, '×'),
+          ),
+
+          h('div', { className: 'dshfw-stage' },
+            h('video', {
+              ref: videoRef,
+              playsInline: true,
+              controls: true,
+              // ★ 故意**不**把 muted 写成 React prop：写成 prop 的话每次重渲染
+              //   React 都会把它按 audible 重置一遍，用户在小窗里手动静音又会被弹回来。
+              //   静音只由下面那条 effect（回声控制）与用户自己的控件决定。
+              'aria-label': '直播小窗',
+            }),
+            // 弹幕 canvas 的容器：attachDanmaku 只往它**内部**塞 canvas
+            h('div', { ref: dmLayerRef, className: 'dshfw-dm' }),
+            ui.error ? h('div', { className: 'dshfw-stub' }, ui.error) : null,
+          ),
+
+          h('div', { className: 'dshfw-foot' },
+            h('input', {
+              className: 'dshfw-input',
+              value: ui.dmInput,
+              placeholder: '发弹幕…（回车）',
+              'aria-label': '发弹幕到这个直播间',
+              disabled: ui.dmSending,
+              maxLength: 100,
+              onChange: (e) => setUi((prev) => ({ ...prev, dmInput: e.target.value, dmError: '' })),
+              onKeyDown: (e) => {
+                if (e.key === 'Enter') {
+                  e.stopPropagation()
+                  e.preventDefault()
+                  void sendDanmaku()
+                }
+              },
+            }),
+            h('button', {
+              className: 'dshfw-send',
+              onClick: () => void sendDanmaku(),
+              disabled: ui.dmSending || !ui.dmInput.trim(),
+            }, ui.dmSending ? '…' : '发送'),
+            // 被自动播放拦过 → 必须一眼看得到怎么开声音（点按钮才在用户手势里）
+            ui.blocked ? h('button', {
+              className: 'dshfw-send',
+              onClick: () => {
+                const video = videoRef.current
+                if (!video) return
+                video.muted = false
+                if (video.volume === 0) video.volume = 0.8
+                const played = video.play()
+                if (played && typeof played.catch === 'function') played.catch(() => { /* 忽略 */ })
+                setUi((prev) => ({ ...prev, blocked: false, error: '' }))
+              },
+              title: '浏览器拦了带声音的自动播放，点这里开声音',
+            }, '🔇 开声音') : null,
+          ),
+          ui.dmError ? h('div', { className: 'dshfw-err', role: 'alert' }, ui.dmError) : null,
+        )
+      }
+
+      /** 浮窗层：订阅模块级列表，画在 overlay 里。 */
+      function FloatLayer() {
+        const [wins, setWins] = React.useState(() => floatSnapshot())
+
+        React.useEffect(() => subscribeFloats(setWins), [])
+
+        // 样式只注入一次；卸载时摘掉
+        React.useEffect(() => {
+          const style = document.createElement('style')
+          style.setAttribute('data-dsh-bilibili-live', 'float')
+          style.textContent = FLOAT_CSS
+          document.head.appendChild(style)
+          return () => { try { style.remove() } catch { /* 忽略 */ } }
+        }, [])
+
+        if (!wins.length) return null
+        return h(React.Fragment, null, wins.map((win) =>
+          h(FloatWindow, { key: win.key, win, audible: floatAudible(win.key, win.roomId, wins) })))
+      }
+      return FloatLayer
     }
 
     // ─────────────── React 组件 ───────────────
@@ -1852,6 +2469,8 @@ window.__ModuleLoader__.load({
       ducked,
       // ── M9 拖拽排序 ──
       draggable, dragging, dropTarget, onDragStartCell, onDragOverCell, onDropCell, onDragEndCell,
+      /** 单路时拖动条仍然存在（拖到对话页用），但格内排序无意义 → 不接落点。 */
+      reorderable,
     }) {
       const { channel, dm } = cell
       const { player } = channel
@@ -2061,15 +2680,26 @@ window.__ModuleLoader__.load({
        * 背景是有意的另一个播放实例（面板关掉它还要继续），所以不能共享元素；
        * 能做的只是把面板这一路静音，把声音让给背景。
        * 用 `muted` 而不是改音量：与 Solo 一致，不碰用户的音量数值。
+       *
+       * M12 把这条扩到浮窗：拖到对话页的浮窗是第三个播放实例，
+       * 同一个房间同样会回声，所以判据统一走 `overlayPlaysRoom`。
+       *
+       * ★ 必须订阅浮窗列表：不订阅的话，用户把小窗拖到对话页之后，
+       *   这条 effect 没有任何依赖发生变化，面板那一路**不会**让出声音 ——
+       *   于是同一间两路同时出声。订阅是这里唯一能听到"浮窗变了"的入口。
        */
       React.useEffect(() => {
         const video = player.video
-        if (!video) return
-        const roomId = String((player && player.roomId) || '')
-        const shouldMute = Boolean(roomId) && roomId === backgroundRoomId()
-        if (video.muted === shouldMute || ducked) return
-        video.muted = shouldMute
-        player.emit({ soloMuted: shouldMute })
+        if (!video) return undefined
+        const apply = () => {
+          const roomId = String((player && player.roomId) || '')
+          const shouldMute = Boolean(roomId) && overlayPlaysRoom(roomId)
+          if (video.muted === shouldMute || ducked) return
+          video.muted = shouldMute
+          player.emit({ soloMuted: shouldMute })
+        }
+        apply()
+        return subscribeFloats(apply)
       }, [ducked, player, ui.status, ui.mode])
 
       function onStop() {
@@ -2217,7 +2847,7 @@ window.__ModuleLoader__.load({
          * 这两个处理器只在真的有一次内部拖动时生效（`draggable` 为真），
          * 所以不会干扰宿主的文件拖放。
          */
-        onDragOver: draggable
+        onDragOver: draggable && reorderable
           ? (e) => {
             if (typeof onDragOverCell === 'function') {
               e.preventDefault()
@@ -2226,7 +2856,7 @@ window.__ModuleLoader__.load({
             }
           }
           : undefined,
-        onDrop: draggable
+        onDrop: draggable && reorderable
           ? (e) => {
             if (typeof onDropCell === 'function') {
               e.preventDefault()
@@ -2253,24 +2883,40 @@ window.__ModuleLoader__.load({
         },
       },
         /**
-         * ── 拖拽把手（M9）──
+         * ── 拖拽把手（M9 排序 + M12 拖成浮窗）──
          *
-         * 只有多路时给（单路没什么可排的）。它是**独立的一条窄条**而不是整格可拖：
-         * 格子里有 video 控件、输入框、音量滑块，整格可拖会跟它们抢指针。
-         * `cursor: grab` 是对用户唯一可靠的提示。
+         * ★ 用户 2026-12-08 要求：**单路也要有这条拖动条**，且与多路「同步」——
+         *   所以它不再只在多路时出现，单路同样渲染同一条（同样 8px、同样 grab 手感）。
+         *   单路时的意义是「拖到对话页变小窗」，多路时两者都可用（见下）。
+         *
+         * 它仍是**独立的一条窄条**而不是整格可拖：格子里有 video 控件、输入框、
+         * 音量滑块，整格可拖会跟它们抢指针。`cursor: grab` 是唯一可靠的提示。
          */
-        draggable && h('div', {
+        h('div', {
           draggable: true,
           onDragStart: (e) => {
-            // 只有从这条把手发起才算排序；格子里其他地方的拖拽不参与
+            // 这条把手一次拖动同时写入两种载荷，落点自己挑认得的那一种：
+            //   - 格子上（宫格内）→ 排序
+            //   - 对话页（浮窗层）→ 变成小窗
             try {
-              e.dataTransfer.effectAllowed = 'move'
+              e.dataTransfer.effectAllowed = 'copyMove'
               // 某些浏览器要求必须 setData 才会真的开始拖
               e.dataTransfer.setData('text/plain', cell.id)
+              const payload = {
+                roomId: String(player.roomId || ''),
+                // /room 的返回里没有主播昵称（只有 title），所以名字就用标题兜底
+                title: String((player.room && player.room.title) || ''),
+              }
+              draggingCell = payload
+              e.dataTransfer.setData(FLOAT_MIME, JSON.stringify(payload))
+              if (payload.roomId) {
+                e.dataTransfer.setData('text/uri-list', 'https://live.bilibili.com/' + payload.roomId)
+              }
             } catch { /* 忽略 */ }
             if (typeof onDragStartCell === 'function') onDragStartCell(cell.id)
           },
           onDragEnd: () => {
+            draggingCell = null
             if (typeof onDragEndCell === 'function') onDragEndCell()
           },
           onDragOver: (e) => {
@@ -2282,8 +2928,12 @@ window.__ModuleLoader__.load({
             e.stopPropagation()
             if (typeof onDropCell === 'function') onDropCell(cell.id)
           },
-          title: '按住这里拖动，可以调整这一格的顺序',
-          'aria-label': '拖动调整顺序',
+          title: player.roomId
+            ? (draggable
+                ? '按住拖到别处调整顺序；拖到对话页会变成一个小窗'
+                : '按住拖到对话页，就把它变成一个小窗')
+            : '按住这里可以调整顺序；先开播再拖到对话页当小窗',
+          'aria-label': '拖动这一格（可排序，也可拖到对话页变成小窗）',
           style: {
             flex: '0 0 auto', height: 8, borderRadius: 3, cursor: 'grab',
             background: dragging
@@ -2774,6 +3424,15 @@ window.__ModuleLoader__.load({
     /** M7：壁纸层的落点（frame-wide 浮层，压到 UI 背后）。 */
     const WALLPAPER_SLOT = 'shell.overlay'
     const WALLPAPER_ENTRY_ID = 'dsh-bilibili-live.wallpaper'
+    /**
+     * M12：浮动小窗的落点。
+     *
+     * 同一个 `shell.overlay`，但是**另一个注册 id**：浮窗与壁纸是两种层叠方向
+     * 完全相反的东西（浮窗要浮在 UI 之上、可点；壁纸要落在 UI 背后），
+     * 混成一个注册会让两套 z-index 与指针策略互相打架。
+     */
+    const FLOAT_SLOT = 'shell.overlay'
+    const FLOAT_ENTRY_ID = 'dsh-bilibili-live.float'
     const HEADER_ENTRY_ID = 'dsh-bilibili-live.live-now'
     const HEADER_POLL_MS = 60 * 1000
     const MAX_HEADER_AVATARS = 5
@@ -3545,7 +4204,12 @@ window.__ModuleLoader__.load({
         }
       }
 
-      return h('div', { style: S.root },
+      return h('div', {
+        style: S.root,
+        // ★ M12：给这一棵子树一个自己的标记，drop 时据此区分
+        //   「宫格内排序」与「拖到对话页变小窗」（见 insideBiliPanel）
+        'data-dsh-bili-live-panel': '',
+      },
         // ── 工具栏：布局 / 新开一路 / 编码 / 登录 ──
         h('div', { style: S.toolbar },
           // 布局不再可选：显示当前排布，用户一眼知道"为什么是这样"
@@ -3730,9 +4394,13 @@ window.__ModuleLoader__.load({
               // 一键静音：所有路一起静音。走 muted，不动各自的 volume。
               ducked: muteAll,
 
-              // ── M9 拖拽排序 ──
-              // 只有多路时给把手：单路没什么可排的。
-              draggable: cells.length > 1,
+              // ── M9 拖拽排序 + M12 拖成浮窗 ──
+              // ★ 单路也照样给（用户 2026-12-08 要求单路有同一条拖动条）。
+              //   单路时排序没有意义（只有一格），但拖动条本身是「拖到对话页」的入口，
+              //   所以渲染不变、只是拖到格子上的排序成为无害的空操作。
+              draggable: true,
+              // 单路时不做排序高亮：没有第二格可落，划线只会让人以为放错了
+              reorderable: cells.length > 1,
               dragging: dragId === cell.id,
               dropTarget: dropIndex === index && Boolean(dragId) && dragId !== cell.id,
               onDragStartCell: (id) => { setDragId(id); setDropIndex(index) },
@@ -4026,6 +4694,10 @@ window.__ModuleLoader__.load({
         takePendingRooms, requestOpenRoom, hoverLiveGroups,
         // M7：壁纸层
         WALLPAPER_SLOT, WALLPAPER_ENTRY_ID, WALLPAPER_MIME, WALLPAPER_EVENT, requestWallpaper,
+        // M12：拖到对话页的浮动小窗（自由位置，最多 9 个）
+        FLOAT_SLOT, FLOAT_ENTRY_ID, FLOAT_MIME, FLOAT_MAX, FLOAT_SIZE,
+        addFloatWindow, removeFloatWindow, moveFloatWindow, floatSnapshot, subscribeFloats,
+        floatAudible,
         // 面板同步间隔（自检钉死）
         DIRECTOR_POLL_MS,
       },
@@ -4085,6 +4757,16 @@ window.__ModuleLoader__.load({
             { name: WALLPAPER_SLOT, id: WALLPAPER_ENTRY_ID, order: 5 },
             makeWallpaperLayer(() => ctx.get('theme')))))
 
+        // ── 2c-2. 浮动小窗层（M12）：拖格子到对话页 → 自由停靠的小播放窗 ──
+        //
+        // 与壁纸层同一个 slot、不同 id：壁纸压到 UI 背后（负 z-index + 挂 body），
+        // 浮窗要浮在 UI 之上且可交互，两者不能混成一个注册。
+        // 上限 9 个与宫格一致（用户 2026-12-08 明确"最多 9 个都能拖"）。
+        ctx.effect(() => ctx.slots.inject(FLOAT_SLOT, () =>
+          ctx.slots.register(
+            { name: FLOAT_SLOT, id: FLOAT_ENTRY_ID, order: 6 },
+            makeFloatLayer(() => ctx.get('theme')))))
+
         // ── 2d. 放下：对话内容区接受拖过来的头像 ──
         //
         // 拖放目标要挂在对话区域上，而不是整个 document：挂 document 会把
@@ -4092,20 +4774,58 @@ window.__ModuleLoader__.load({
         // 这里用一个覆盖对话区的透明接收层，只在拖动进行中才出现。
         ctx.effect(() => {
           const onDragOver = (event) => {
-            if (!draggingRoom) return
+            // ★ M12：格子拖动条也能落到对话页 → 变成浮动小窗（要做的事不同）
+            if (!draggingRoom && !draggingCell) return
+            /**
+             * ★ 但有一条必须排除：**在侧栏面板里松开** 是「格内排序」，
+             *   不是「拖到对话页」。没有这一条，用户在宫格里拖一下顺序，
+             *   窗口捕获阶段的 drop 也会顺手建一个浮窗（还带着同一个房间）。
+             */
+            if (draggingCell && insideBiliPanel(event.target)) return
             // 必须 preventDefault 才允许 drop（HTML5 拖放的硬规定）
             event.preventDefault()
-            if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+            if (event.dataTransfer) {
+              event.dataTransfer.dropEffect = draggingCell ? 'copy' : 'copy'
+            }
           }
           const onDrop = (event) => {
-            if (!draggingRoom) return
+            // 两条来源分开处理：拖头像 = 整页壁纸；拖格子 = 自由浮窗
+            const cellPayload = draggingCell
+            const roomPayload = draggingRoom
+            if (!cellPayload && !roomPayload) return
+            // 面板内的排序落点交给格子自己的 onDropCell，这里不抢
+            if (cellPayload && insideBiliPanel(event.target)) {
+              draggingCell = null
+              return
+            }
             event.preventDefault()
-            let payload = draggingRoom
+            const at = { x: event.clientX, y: event.clientY }
+            draggingCell = null
+            draggingRoom = null
+
+            if (cellPayload) {
+              let payload = cellPayload
+              try {
+                const raw = event.dataTransfer && event.dataTransfer.getData(FLOAT_MIME)
+                if (raw) payload = JSON.parse(raw)
+              } catch { /* 用 draggingCell 兜底 */ }
+              // 落点居中在指针处：小窗不该只有左上角贴着鼠标
+              const win = addFloatWindow(payload, {
+                x: at.x - FLOAT_SIZE.w / 2,
+                y: at.y - 18,
+              })
+              if (!win) {
+                // 满 9 个或没有房间号：明确告诉用户，而不是静默失败
+                console.warn('[dsh-bili-live] 浮动小窗没加成（已满 ' + FLOAT_MAX + ' 个，或这一格还没开播）')
+              }
+              return
+            }
+
+            let payload = roomPayload
             try {
               const raw = event.dataTransfer && event.dataTransfer.getData(WALLPAPER_MIME)
               if (raw) payload = JSON.parse(raw)
             } catch { /* 用 draggingRoom 兜底 */ }
-            draggingRoom = null
             if (payload && payload.roomId) requestWallpaper(payload)
           }
           window.addEventListener('dragover', onDragOver, true)

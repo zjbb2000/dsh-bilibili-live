@@ -41,6 +41,16 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
   sound**, because a live stream you deliberately dragged in is something you want to hear. If
   the browser blocks autoplay with audio, the picture starts muted instead and the badge turns
   into a red `🔇 开声音` button — clicking it unmutes inside a user gesture.
+  **You can send danmaku from the background too.** When signed in, the badge carries a small
+  `发弹幕…` box that posts to the room playing behind the conversation — no need to switch back
+  to the sidebar. Press Enter to send; a failed send keeps your draft.
+- **Drag a cell onto the conversation to float it.** Every cell — including when only one room is
+  open — has the same narrow handle on top. Drag that handle out of the sidebar and onto the
+  conversation, and the room becomes a **small floating window** at the drop point: about
+  320×230, free to move anywhere by its title bar, keeping everything — danmaku, the danmaku
+  toggle, its own `发弹幕` box, and a close button. Up to **nine** can float at once, each
+  independent of the sidebar: close the panel and they keep playing. Dropping the handle back
+  inside the panel still just reorders the grid, as before.
 - **The agent can see the panel.** Two tools read and drive what is on screen:
   `bili_panel_watch` reports which rooms are open and how lively each of them is,
   `bili_panel_cut` asks the panel to move its focus. They read the live UI state rather than
@@ -65,9 +75,14 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
    picture.
 5. With more than one cell open, `一键静音` mutes every room at once; click it again to restore
    them. To hear a single room, use that cell's own controls.
-6. Drag the narrow handle at the top of a cell to reorder the grid.
+6. Drag the narrow handle at the top of a cell to reorder the grid — that works with one room
+   open too, and the handle is also the way to float a room (next step).
 7. Drag a streamer avatar from the session header onto the conversation to use that room as a
    background.
+8. When signed in, type into the `发弹幕…` box on the background badge and press Enter to send a
+   danmaku to that background room.
+9. Drag a cell's handle onto the conversation instead: it becomes a floating window there, which
+   you can move by its title bar and close with `×`.
 
 ## Requirements and limitations
 
@@ -132,6 +147,12 @@ node dev/selfcheck-director.mjs  # every follow rule: warm-up, hysteresis, coold
 ```
 
 Add `--network` to the `bili` and `danmaku` scripts to also exercise the real Bilibili endpoints.
+
+`pnpm run check` runs all six in order. Every change should leave them green: the last
+section of `selfcheck-client.mjs` is a release gate covering name consistency, packaging
+and documentation, and it stays deliberately red while the account placeholders in
+`package.json` are unfilled. See [RELEASING.md](RELEASING.md) for the release steps and
+[CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 
 ## License
 
