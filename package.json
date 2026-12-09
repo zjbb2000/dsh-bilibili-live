@@ -13,14 +13,14 @@
     "danmaku"
   ],
   "license": "MIT",
-  "author": "GITHUB_USERNAME",
-  "homepage": "https://github.com/GITHUB_USERNAME/dsh-bilibili-live#readme",
+  "author": "zjbb2000",
+  "homepage": "https://github.com/zjbb2000/dsh-bilibili-live#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/GITHUB_USERNAME/dsh-bilibili-live.git"
+    "url": "git+https://github.com/zjbb2000/dsh-bilibili-live.git"
   },
   "bugs": {
-    "url": "https://github.com/GITHUB_USERNAME/dsh-bilibili-live/issues"
+    "url": "https://github.com/zjbb2000/dsh-bilibili-live/issues"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
