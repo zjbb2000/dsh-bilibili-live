@@ -179,14 +179,24 @@ window.__ModuleLoader__.load({
        *
        * hero frame 包在 `.body`（position:relative）里，而 `.body` 紧跟在
        * 40px 高的空 header 之后。为了让入口与会话页标题栏同一行，
-       * 用 absolute + `top:-30` 回到 header 的 10px 内边距处；
-       * `right:28` 与 header 自身的右内边距一致。用 absolute 而非 fixed，
-       * 才能在右侧栏打开时仍贴着**会话栏**的右边缘，而不是跑到窗口最右边。
+       * 用 absolute + `top:-30` 回到 header 的 10px 内边距处。用 absolute
+       * 而非 fixed，才能在右侧栏打开时仍贴着**会话栏**的右边缘，而不是
+       * 跑到窗口最右边。
+       *
+       * ★ 不能照抄 header 的 `right:28`：会话页的入口是 flex 项，天然排在
+       *   `conversation.session.header.corner` 的「展开右侧栏」按钮左边；
+       *   首页这个是 absolute 浮层，若也贴到 28px，就会盖住那颗按钮
+       *   （按钮带 `margin-right:-16px`，实际占右边缘约 12~40px）。
+       *   按宿主 CSS 算出「展开右侧栏」按钮的左边缘：
+       *     header 右内边距 28 − corner 溢出 16 + 按钮宽 28 = 40px。
+       *   首页入口右边缘必须停在这条线之外，所以用 `right:48`（留 8px 间隙）。
+       *   会话页的入口是 flex 项，天然排在按钮左边（两者之间还有 8px gap）；
+       *   首页是 absolute 浮层，必须自己让出这段空间，否则就会盖住按钮。
        *
        * macOS 下这行是窗口拖动区，必须显式 no-drag 才能点得到。
        */
       homeTopRight: {
-        position: 'absolute', top: -30, right: 28, zIndex: 30,
+        position: 'absolute', top: -30, right: 48, zIndex: 30,
         pointerEvents: 'auto', WebkitAppRegion: 'no-drag',
       },
       // 悬停浮层：用 fixed 定位钉在入口下方，避开宿主 header 的 overflow 裁剪

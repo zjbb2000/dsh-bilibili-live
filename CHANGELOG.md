@@ -2,6 +2,13 @@
 
 Notable changes to `dsh-bilibili-live`. The plugin follows semantic versioning.
 
+## 1.6.1
+
+- **Fixed:** on the home page the "看直播" button and streamer avatars overlapped the sidebar's
+  expand button in the top-right corner. The home entry is an absolutely positioned layer, unlike
+  the conversation page's flex item, so it now stops at `right: 48px` — clear of the expand button
+  (whose left edge is 40px from the right) with an 8px gap. The conversation page was unaffected.
+
 ## 1.6.0
 
 - **New:** the "看直播" button and the live streamer avatars now also appear in the top-right
