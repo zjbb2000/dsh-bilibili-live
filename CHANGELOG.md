@@ -2,6 +2,13 @@
 
 Notable changes to `dsh-bilibili-live`. The plugin follows semantic versioning.
 
+## 1.6.0
+
+- **New:** the "看直播" button and the live streamer avatars now also appear in the top-right
+  corner of the home page, matching the conversation page. The same component backs both seats:
+  click to open/focus the panel, click an avatar to start that room, hover to see all live
+  followed streamers, and drag an avatar onto the conversation to use it as a wallpaper.
+
 ## 1.5.1
 
 - **Fixed:** the two controls in a floating window's title bar (the danmaku toggle and `×`) did

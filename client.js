@@ -170,6 +170,25 @@ window.__ModuleLoader__.load({
         fontSize: 10, color: 'var(--dsw-alias-label-secondary)',
         whiteSpace: 'nowrap', flexShrink: 0,
       },
+      /**
+       * M13：首页（hero 阶段）入口的右上角落点。
+       *
+       * 会话页的入口挂在 `conversation.session.header.utilities` 里，但那条
+       * 只在 sessionId 存在且非 hideChrome 时才渲染 —— 首页根本不挂载它。
+       * 所以首页改由 `conversation.hero.frame` 的 HOC 层补同一个组件。
+       *
+       * hero frame 包在 `.body`（position:relative）里，而 `.body` 紧跟在
+       * 40px 高的空 header 之后。为了让入口与会话页标题栏同一行，
+       * 用 absolute + `top:-30` 回到 header 的 10px 内边距处；
+       * `right:28` 与 header 自身的右内边距一致。用 absolute 而非 fixed，
+       * 才能在右侧栏打开时仍贴着**会话栏**的右边缘，而不是跑到窗口最右边。
+       *
+       * macOS 下这行是窗口拖动区，必须显式 no-drag 才能点得到。
+       */
+      homeTopRight: {
+        position: 'absolute', top: -30, right: 28, zIndex: 30,
+        pointerEvents: 'auto', WebkitAppRegion: 'no-drag',
+      },
       // 悬停浮层：用 fixed 定位钉在入口下方，避开宿主 header 的 overflow 裁剪
       // （overflow 只裁剪非 fixed 后代）。内容全部用主题 token，不写死颜色。
       hoverPopover: {
@@ -3421,6 +3440,13 @@ window.__ModuleLoader__.load({
     //      由 PlayerBody 消费，复用 M5 已有的 openFromFollowing（满 9 格/去重都走同一入口）；
     //   3. 轮询只在页面可见时跑，隐藏立即停（§6.3 第 7 条）。
     const HEADER_SLOT = 'conversation.session.header.utilities'
+    /**
+     * M13：首页（hero 阶段）没有 session header，入口改挂在 hero frame 的 HOC 层。
+     * 这个 slot 是 `conversation.content` factory 持有的 root-scoped HOC，
+     * 注册字段是 `id`（与 host 的 pixel-whale 层并存），`order` 决定嵌套层级。
+     */
+    const HOME_FRAME_SLOT = 'conversation.hero.frame'
+    const HOME_ENTRY_ID = 'dsh-bilibili-live.home-live-now'
     /** M7：壁纸层的落点（frame-wide 浮层，压到 UI 背后）。 */
     const WALLPAPER_SLOT = 'shell.overlay'
     const WALLPAPER_ENTRY_ID = 'dsh-bilibili-live.wallpaper'
@@ -3756,6 +3782,29 @@ window.__ModuleLoader__.load({
         )
       }
       return LiveNowEntry
+    }
+
+    /**
+     * M13：首页（`conversation.hero.frame` 的 hero 阶段）补一个右上角落点。
+     *
+     * 会话页的入口在 `conversation.session.header.utilities`，那条只在
+     * 「有会话且非 blank」时渲染；首页的 header 是空的，所以必须在 hero
+     * 层补同一个 LiveNowEntry，用户才不会觉得「装了插件但首页看不到」。
+     *
+     * 用 `display: contents` 包一层，和宿主 PixelWhale 的做法一致 —— 不参与
+     * 布局，不改变滚动容器的 flex 结构。只在 hero 为真时渲染入口，避免与
+     * 会话页 utilities 里的那一份同时在场。
+     */
+    function makeHomeTopRightEntry(getRight) {
+      const Entry = makeLiveNowEntry(getRight)
+      function HomeTopRightFrame(props) {
+        const hero = Boolean(props && props.hero)
+        return h('div', { style: { display: 'contents' } },
+          hero ? h('div', { style: S.homeTopRight }, h(Entry)) : null,
+          props && props.children,
+        )
+      }
+      return HomeTopRightFrame
     }
 
     function PlayerBody(props) {
@@ -4689,8 +4738,9 @@ window.__ModuleLoader__.load({
         groupFollowings, findCellByRoom, canOpenMore, FOLLOW_STATUS_TTL, FOLLOW_LIST_TTL,
         // M5.3：空播放器复用 + 直接起播
         findReusableCell, requestCellPlay,
-        // M5.1：顶部栏在播头像
+        // M5.1：顶部栏在播头像 / M13：首页右上角同源入口
         pickLiveEntries, MAX_HEADER_AVATARS, HEADER_POLL_MS, HEADER_SLOT, HEADER_ENTRY_ID,
+        HOME_FRAME_SLOT, HOME_ENTRY_ID,
         takePendingRooms, requestOpenRoom, hoverLiveGroups,
         // M7：壁纸层
         WALLPAPER_SLOT, WALLPAPER_ENTRY_ID, WALLPAPER_MIME, WALLPAPER_EVENT, requestWallpaper,
@@ -4744,6 +4794,16 @@ window.__ModuleLoader__.load({
           ctx.slots.register(
             { name: HEADER_SLOT, id: HEADER_ENTRY_ID, order: 10 },
             makeLiveNowEntry(() => ctx.get('sidebarRight')))))
+
+        // ── 2b-2. 首页右上角入口（M13）──
+        // 首页没有 session header（ConversationSessionHeader 只在 sessionId 存在时渲染），
+        // 所以同一个 LiveNowEntry 必须再挂一次到 hero frame 层。
+        // `conversation.hero.frame` 是 HOC slot：用新的 id 加一层，不替换宿主 pixel-whale；
+        // order 100 放在最外层，display:contents 保证不改变宿主布局。
+        ctx.effect(() => ctx.slots.inject(HOME_FRAME_SLOT, () =>
+          ctx.slots.register(
+            { name: HOME_FRAME_SLOT, id: HOME_ENTRY_ID, order: 100 },
+            makeHomeTopRightEntry(() => ctx.get('sidebarRight')))))
 
         // ── 2c. 壁纸层（M7）：拖头像到对话页 → 把这一路画在 UI 背后 ──
         //

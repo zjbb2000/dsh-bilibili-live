@@ -61,8 +61,8 @@ draws realtime danmaku over the video, and shows which of the streamers you foll
 - **Right sidebar** — a tab named `B站直播` (Bilibili live). It opens docked by default; you can
   float it, drag it, and resize it. Closing the tab leaves a card in the sidebar's guide page so
   you can reopen it.
-- **Session header** — the `看直播` button and the live streamer avatars, to the right of the
-  session title.
+- **Session header and home page top-right** — the `看直播` button and the live streamer avatars,
+  in the same place and with the same behavior on both.
 
 ## Using it
 

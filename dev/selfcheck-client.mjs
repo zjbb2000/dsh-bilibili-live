@@ -200,9 +200,17 @@ check('M5.1：注册了顶部栏入口（conversation.session.header.utilities�
 check('M5.1：顶部栏入口是 list slot，注册用 id 不是 key',
   headerReg && typeof headerReg.id === 'string' && headerReg.id === PKG.name + '.live-now' &&
   headerReg.key === undefined, JSON.stringify(headerReg))
-// body + title + 顶部栏 + 壁纸层 + 浮窗层。数量钉死，防止以后又悄悄多出第六个。
-check('slot 注册恰好 body/title/顶部栏/壁纸/浮窗五处',
-  log.slotRegistrations.length === 5, String(log.slotRegistrations.length))
+// M13：首页右上角入口 —— 同一个 LiveNowEntry 复用，挂在 hero frame HOC slot。
+const homeReg = log.slotRegistrations.find((r) => r.name === 'conversation.hero.frame')
+check('M13：注册了首页 hero frame 入口', homeReg !== undefined)
+check('M13：首页入口是 HOC slot，用独立 id，不替换宿主 pixel-whale',
+  homeReg && homeReg.id === PKG.name + '.home-live-now' && homeReg.key === undefined,
+  JSON.stringify(homeReg))
+check('M13：首页入口挂在外层（order 100，display:contents 不改布局）',
+  homeReg && homeReg.order === 100, JSON.stringify(homeReg))
+// body + title + 会话顶部栏 + 首页 hero frame + 壁纸层 + 浮窗层。数量钉死。
+check('slot 注册恰好 body/title/会话顶部栏/首页入口/壁纸/浮窗六处',
+  log.slotRegistrations.length === 6, String(log.slotRegistrations.length))
 
 // ★「面板一片空白」回归点：body 必须挂在本地 ErrorBoundary 后面，
 // 否则任何渲染错误冒泡到宿主 SlotErrorBoundary 都会被 abdicate 成空白 deadCell。
